@@ -66,12 +66,31 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 - sparkline de débit (historique) dans le header + panneau DÉBIT
 - horloge de session dans le journal d'activité
 
-## Thème
+## Thème : 100 % ANSI, suit le thème du terminal
 
-`src/theme.rs` : palette **gruvbox_dark** copiée des valeurs de
-`~/.config/jagalite.superseedr/themes/templates/gruvbox_dark.toml`
-(`semantic` + `scale`). Pour ajouter un autre thème, dupliquer `Theme::gruvbox_dark()`
-(ou plus tard : charger les TOML SuperSeedr directement depuis `~/.config/goose/themes/`).
+Aucune couleur RGB en dur dans `src/theme.rs` : uniquement `Color::Reset`
+(fond + texte par défaut du terminal) et `Color::Indexed(0..=15)` (palette ANSI
+remappée par le terminal). Mapping identique à celui qu'Omarchy génère dans
+`kitty.conf` : `0 = background`, `1 red`, `2 green`, `3 yellow`, `4 blue`,
+`5 magenta`, `6 cyan`, `7 foreground`, `8 muted`, `9..15 = bright_*`.
+Quand tu changes de thème Omarchy (`omarchy-theme-set …`), toute l'UI suit
+automatiquement : fond, texte, accents, bordures, hélice, charts.
+
+Les animations sont quantifiées sur la palette (pas de lerp RGB possible en
+ANSI) : `theme::cycle(&[a, b], tick, period)` et `Theme::rainbow(tick, period)`
+cyclent dans l'échelle de couleurs du terminal.
+
+### Snapshots et thème
+
+L'export SVG résout les couleurs ANSI avec le `colors.toml` du thème Omarchy :
+
+```bash
+./target/release/goose-tui --snapshot out/x.svg --tick 90            # thème courant
+./target/release/goose-tui --snapshot out/x.svg --tick 90 --palette gruvbox
+./target/release/goose-tui --snapshot out/x.svg --tick 90 --palette nord
+```
+
+`out/compare-themes.png` : le même écran en rose-pine (clair), gruvbox, nord et kanagawa.
 
 ## Du POC au vrai fork goose
 

@@ -1,8 +1,10 @@
-//! Export d'un Buffer ratatui en SVG (pour captures headless via TestBackend).
+//! Export d'un Buffer ratatui en SVG (captures headless via TestBackend).
+//! Les couleurs ANSI (Reset / Indexed) sont résolues avec la palette du thème
+//! Omarchy (voir palette.rs) pour refléter ce que le terminal affichera.
 use ratatui::buffer::Buffer;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Modifier;
 
-use crate::theme::hex;
+use crate::palette::{Palette, hex};
 
 const CW: u16 = 10; // largeur cellule px
 const CH: u16 = 20; // hauteur cellule px
@@ -15,13 +17,14 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-pub fn buffer_to_svg(buf: &Buffer, bg: Color, fg: Color) -> String {
+pub fn buffer_to_svg(buf: &Buffer, pal: &Palette) -> String {
     let area = *buf.area();
     let cols = area.width;
     let rows = area.height;
     let width = PAD * 2 + cols * CW;
     let height = PAD * 2 + rows * CH;
-    let base_bg = hex(bg);
+    let base_bg = hex(pal.bg);
+    let base_fg = hex(pal.fg);
 
     let mut s = String::new();
     s.push_str(&format!(
@@ -37,12 +40,12 @@ pub fn buffer_to_svg(buf: &Buffer, bg: Color, fg: Color) -> String {
         rows * CH
     ));
 
-    // 1. fonds colorés
+    // 1. fonds colorés (uniquement quand ils diffèrent du fond du terminal)
     for y in 0..rows {
         for x in 0..cols {
             let cell = &buf[(x, y)];
-            let cell_bg = cell.bg;
-            if cell_bg != bg && cell_bg != Color::Reset {
+            let cell_bg = pal.resolve(cell.bg, pal.bg);
+            if cell_bg != pal.bg {
                 s.push_str(&format!(
                     "<rect x=\"{}\" y=\"{}\" width=\"{CW}\" height=\"{CH}\" fill=\"{}\"/>\n",
                     PAD + x * CW,
@@ -61,14 +64,8 @@ pub fn buffer_to_svg(buf: &Buffer, bg: Color, fg: Color) -> String {
             if sym.is_empty() || sym == " " || sym == "\u{0}" {
                 continue;
             }
-            let mut color = cell.fg;
-            let mut bgc = cell.bg;
-            if color == Color::Reset {
-                color = fg;
-            }
-            if bgc == Color::Reset {
-                bgc = bg;
-            }
+            let mut color = pal.resolve(cell.fg, pal.fg);
+            let mut bgc = pal.resolve(cell.bg, pal.bg);
             if cell.modifier.contains(Modifier::REVERSED) {
                 std::mem::swap(&mut color, &mut bgc);
             }

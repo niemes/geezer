@@ -1,11 +1,24 @@
-//! Palette "gruvbox_dark", reprise du thème SuperSeedr de l'utilisateur
-//! (~/.config/jagalite.superseedr/themes/templates/gruvbox_dark.toml).
+//! Thème 100 % ANSI : suit automatiquement le thème du terminal (Omarchy).
+//!
+//! Aucune couleur RGB en dur : uniquement `Color::Reset` (fond / texte par
+//! défaut du terminal) et `Color::Indexed(0..=15)` (palette ANSI, que le
+//! terminal remappe selon le thème courant). Mapping Omarchy (kitty.conf) :
+//!   0 = background, 1 red, 2 green, 3 yellow, 4 blue, 5 magenta, 6 cyan,
+//!   7 = foreground, 8 = muted, 9..15 = bright_*.
+//!
+//! Les animations sont "quantifiées" sur la palette (pas de lerp RGB possible
+//! avec des indices ANSI) : on cycle dans l'échelle de couleurs du terminal.
 use ratatui::style::{Color, Style};
 
 #[derive(Clone, Copy)]
 pub struct Theme {
+    /// Fond : Reset = fond par défaut du terminal.
     pub bg: Color,
+    /// Texte posé sur un aplat de couleur (chip) : couleur de fond du thème.
+    pub on_accent: Color,
+    /// Fond de cartouche (Indexed 0 = couleur de fond ANSI).
     pub surface1: Color,
+    /// Fond de code inline / cases vides (Indexed 8 = muted).
     pub surface2: Color,
     pub border: Color,
     pub text: Color,
@@ -19,48 +32,52 @@ pub struct Theme {
     pub aqua: Color,
     pub blue: Color,
     pub purple: Color,
-    /// Échelle de couleurs utilisée pour les gradients animés (comme [scale] de SuperSeedr).
+    /// Échelle de couleurs (palette ANSI) pour gradients & animations.
     pub scale: [Color; 8],
 }
 
 impl Theme {
-    pub const fn gruvbox_dark() -> Self {
+    pub const fn terminal() -> Self {
         Self {
-            bg: Color::Rgb(0x28, 0x28, 0x28),
-            surface1: Color::Rgb(0x32, 0x30, 0x2f),
-            surface2: Color::Rgb(0x42, 0x3d, 0x3a),
-            border: Color::Rgb(0x61, 0x58, 0x4e),
-            text: Color::Rgb(0xeb, 0xdb, 0xb2),
-            subtext0: Color::Rgb(0xa8, 0x99, 0x84),
-            subtext1: Color::Rgb(0xd5, 0xc4, 0xa1),
-            overlay0: Color::Rgb(0x7c, 0x6f, 0x64),
-            red: Color::Rgb(0xfb, 0x49, 0x34),
-            orange: Color::Rgb(0xfe, 0x80, 0x19),
-            yellow: Color::Rgb(0xfa, 0xbd, 0x2f),
-            green: Color::Rgb(0xb8, 0xbb, 0x26),
-            aqua: Color::Rgb(0x83, 0xa5, 0x98),
-            blue: Color::Rgb(0x45, 0x85, 0x88),
-            purple: Color::Rgb(0xd3, 0x86, 0x9b),
+            bg: Color::Reset,
+            on_accent: Color::Indexed(0),
+            surface1: Color::Indexed(0),
+            surface2: Color::Indexed(8),
+            border: Color::Indexed(8),
+            text: Color::Reset,
+            subtext0: Color::Indexed(7),
+            subtext1: Color::Indexed(7),
+            overlay0: Color::Indexed(8),
+            red: Color::Indexed(1),
+            orange: Color::Indexed(9),
+            yellow: Color::Indexed(3),
+            green: Color::Indexed(2),
+            aqua: Color::Indexed(6),
+            blue: Color::Indexed(4),
+            purple: Color::Indexed(5),
             scale: [
-                Color::Rgb(0x83, 0xa5, 0x98),
-                Color::Rgb(0xb8, 0xbb, 0x26),
-                Color::Rgb(0xfa, 0xbd, 0x2f),
-                Color::Rgb(0xfe, 0x80, 0x19),
-                Color::Rgb(0xfb, 0x49, 0x34),
-                Color::Rgb(0xcc, 0x24, 0x1d),
-                Color::Rgb(0xd3, 0x86, 0x9b),
-                Color::Rgb(0xd6, 0x5d, 0x0e),
+                Color::Indexed(6),  // cyan
+                Color::Indexed(2),  // green
+                Color::Indexed(3),  // yellow
+                Color::Indexed(9),  // bright red (orange-ish)
+                Color::Indexed(1),  // red
+                Color::Indexed(5),  // magenta
+                Color::Indexed(13), // bright magenta
+                Color::Indexed(14), // bright cyan
             ],
         }
     }
 
-    /// Échantillonne l'échelle de couleurs (t dans [0,1], boucle).
+    /// Échantillonne l'échelle (discrète : un pas = une couleur de la palette ANSI).
     pub fn scale_at(&self, t: f32) -> Color {
-        let n = self.scale.len() as f32;
-        let x = t.rem_euclid(1.0) * (n - 1.0);
-        let i = x.floor() as usize;
-        let f = x - i as f32;
-        lerp(self.scale[i], self.scale[(i + 1) % self.scale.len()], f)
+        let n = self.scale.len();
+        let idx = ((t.rem_euclid(1.0) * n as f32) as usize).min(n - 1);
+        self.scale[idx]
+    }
+
+    /// Fait défiler l'échelle dans le temps (bordure de header, hélice…).
+    pub fn rainbow(&self, tick: u64, period: f32) -> Color {
+        self.scale_at(tick as f32 / period.max(1.0))
     }
 
     pub fn base_style(&self) -> Style {
@@ -68,47 +85,13 @@ impl Theme {
     }
 }
 
-pub fn rgb(c: Color) -> (u8, u8, u8) {
-    match c {
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Black => (0, 0, 0),
-        Color::Red => (205, 49, 49),
-        Color::Green => (13, 188, 121),
-        Color::Yellow => (229, 229, 16),
-        Color::Blue => (36, 114, 200),
-        Color::Magenta => (188, 63, 188),
-        Color::Cyan => (17, 168, 205),
-        Color::Gray => (229, 229, 229),
-        Color::DarkGray => (102, 102, 102),
-        Color::LightRed => (241, 76, 76),
-        Color::LightGreen => (35, 209, 139),
-        Color::LightYellow => (245, 245, 67),
-        Color::LightBlue => (59, 142, 234),
-        Color::LightMagenta => (214, 112, 214),
-        Color::LightCyan => (41, 184, 219),
-        Color::White => (255, 255, 255),
-        _ => (235, 219, 178),
+/// Cycle entre plusieurs couleurs de la palette (remplace l'ancien pulse RGB :
+/// pas de fondu continu possible en ANSI, on change de couleur par paliers).
+pub fn cycle(colors: &[Color], tick: u64, period: f32) -> Color {
+    if colors.is_empty() {
+        return Color::Reset;
     }
-}
-
-pub fn lerp(a: Color, b: Color, t: f32) -> Color {
-    let (ar, ag, ab) = rgb(a);
-    let (br, bg, bb) = rgb(b);
-    let t = t.clamp(0.0, 1.0);
-    Color::Rgb(
-        (ar as f32 + (br as f32 - ar as f32) * t) as u8,
-        (ag as f32 + (bg as f32 - ag as f32) * t) as u8,
-        (ab as f32 + (bb as f32 - ab as f32) * t) as u8,
-    )
-}
-
-/// Couleur qui pulse sinusoïdalement entre `a` et `b`.
-pub fn pulse(a: Color, b: Color, tick: u64, period: f32) -> Color {
-    let phase = (tick as f32) * std::f32::consts::TAU / period;
-    lerp(a, b, phase.sin() * 0.5 + 0.5)
-}
-
-pub fn hex(c: Color) -> String {
-    let (r, g, b) = rgb(c);
-    format!("#{r:02x}{g:02x}{b:02x}")
+    let phase = (tick as f32 / period.max(1.0)).rem_euclid(1.0);
+    let idx = ((phase * colors.len() as f32) as usize).min(colors.len() - 1);
+    colors[idx]
 }

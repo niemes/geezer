@@ -218,7 +218,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
                 1.0
             };
             (
-                theme::pulse(th.yellow, th.orange, app.tick, 24.0),
+                theme::cycle(&[th.yellow, th.orange], app.tick, 14.0),
                 format!("{} {} · {:.0}%", spinner(app.tick), fmt_secs(elapsed), ratio * 100.0),
             )
         }
@@ -294,7 +294,7 @@ fn build_transcript(app: &App, width: usize) -> Vec<Line<'static>> {
             Role::System => {
                 out.push(Line::from(vec![
                     Span::styled(" ◆ ", dim(th.aqua)),
-                    Span::styled(truncate(&m.text, width.saturating_sub(4)), dim(th.overlay0)),
+                    Span::styled(truncate(&m.text, width.saturating_sub(4)), dim(th.subtext0)),
                 ]));
             }
             Role::User => {
@@ -339,7 +339,7 @@ fn build_transcript(app: &App, width: usize) -> Vec<Line<'static>> {
 fn sec_spans(th: &Theme, name: &str) -> Vec<Span<'static>> {
     vec![
         Span::styled(" ▍", dim(th.aqua)),
-        Span::styled(name.to_string(), Style::default().fg(th.overlay0).add_modifier(Modifier::BOLD)),
+        Span::styled(name.to_string(), Style::default().fg(th.subtext0).add_modifier(Modifier::BOLD)),
     ]
 }
 
@@ -363,7 +363,7 @@ fn fmt_tok(n: u64) -> String {
 /// de SuperSeedr. La vitesse de rotation suit le débit de tokens.
 fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let border = theme::pulse(th.purple, th.aqua, app.tick, 90.0);
+    let border = th.rainbow(app.tick, 150.0);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border))
@@ -506,7 +506,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     put(
         frame,
         vec![Line::from(vec![
-            Span::styled(format!("  #{}", app.session), dim(th.overlay0)),
+            Span::styled(format!("  #{}", app.session), dim(th.subtext0)),
             Span::styled(
                 format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
                 dim(th.subtext1),
@@ -541,7 +541,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let mut eff: Vec<Span<'static>> = vec![Span::styled(
         "  EFFORT ",
-        Style::default().fg(th.overlay0).add_modifier(Modifier::BOLD),
+        Style::default().fg(th.subtext0).add_modifier(Modifier::BOLD),
     )];
     for i in 0..5u8 {
         let on = i < app.effort;
@@ -563,7 +563,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
             )),
             Line::from(vec![
                 Span::styled(format!("  {}", fit(app.provider, 14)), dim(th.subtext0)),
-                Span::styled(format!(" · {think}"), dim(th.overlay0)),
+                Span::styled(format!(" · {think}"), dim(th.subtext0)),
             ]),
             Line::from(eff),
         ],
@@ -642,7 +642,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
             Line::from(diff_spans),
             Line::from(Span::styled(
                 format!("  {}", truncate(&commit, w.saturating_sub(2))),
-                dim(th.overlay0),
+                dim(th.subtext0),
             )),
         ],
         &mut y,
@@ -653,7 +653,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     mode_line.push(Span::styled(" ▸▸ ", bold(th.aqua)));
     mode_line.push(Span::styled(
         format!(" {} ", app.mode),
-        Style::default().fg(th.bg).bg(th.aqua).add_modifier(Modifier::BOLD),
+        Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD),
     ));
     put(frame, vec![Line::from(mode_line)], &mut y);
 
@@ -771,7 +771,7 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let busy = app.is_busy();
-    let pulse_col = theme::pulse(th.aqua, th.yellow, app.tick, 48.0);
+    let pulse_col = th.rainbow(app.tick, 110.0);
     let chip = if busy {
         format!(" {} EN DIRECT ", spinner(app.tick))
     } else {
@@ -837,9 +837,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
 
     // ligne statut
     let status_col = if busy {
-        theme::pulse(th.yellow, th.orange, app.tick, 20.0)
+        theme::cycle(&[th.yellow, th.orange], app.tick, 12.0)
     } else {
-        th.overlay0
+        th.subtext0
     };
     let status_word = match app.phase() {
         "tool" => "outil",
@@ -888,7 +888,7 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &App) {
     for a in &app.activity[start..] {
         let width_avail = (inner.width as usize).saturating_sub(9);
         lines.push(Line::from(vec![
-            Span::styled(format!(" +{:>5.1}s ", a.tick as f32 / 30.0), dim(th.overlay0)),
+            Span::styled(format!(" +{:>5.1}s ", a.tick as f32 / 30.0), dim(th.subtext0)),
             Span::styled(format!("{} ", a.glyph), dim(accent(th, a.accent))),
             Span::styled(truncate(&a.text, width_avail), dim(th.subtext1)),
         ]));
@@ -925,11 +925,11 @@ fn draw_throughput(frame: &mut Frame, area: Rect, app: &App) {
     draw_spark(frame, spark_area, hist, 80, th, app.style, th.bg);
 
     let info = Line::from(vec![
-        Span::styled(" pic ", dim(th.overlay0)),
+        Span::styled(" pic ", dim(th.subtext0)),
         Span::styled(peak.to_string(), bold(th.yellow)),
-        Span::styled(" · moy ", dim(th.overlay0)),
+        Span::styled(" · moy ", dim(th.subtext0)),
         Span::styled(avg.to_string(), dim(th.subtext1)),
-        Span::styled(" · now ", dim(th.overlay0)),
+        Span::styled(" · now ", dim(th.subtext0)),
         Span::styled(format!("{} tok/s", app.tok_now), bold(th.green)),
     ]);
     frame.render_widget(
@@ -973,14 +973,14 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     if app.input.is_empty() {
         spans.push(Span::styled(
             "Écris un message à goose…",
-            Style::default().fg(th.overlay0).add_modifier(Modifier::ITALIC),
+            Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
         ));
     } else {
         spans.push(Span::styled(app.input.clone(), Style::default().fg(th.text)));
         let blink = (app.tick / 8) % 2 == 0;
         spans.push(Span::styled(
             "▌",
-            dim(if blink { th.yellow } else { th.bg }),
+            dim(if blink { th.yellow } else { th.surface1 }),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
@@ -1027,7 +1027,7 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
     for (i, (cmd, desc)) in matches.iter().take(n).enumerate() {
         let highlight = i == 0;
         let style = if highlight {
-            Style::default().fg(th.bg).bg(th.aqua).add_modifier(Modifier::BOLD)
+            Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(th.text)
         };
@@ -1052,7 +1052,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let rw = UnicodeWidthStr::width(right.as_str());
     let pad = total.saturating_sub(lw + rw);
     let line = Line::from(vec![
-        Span::styled(left.to_string(), dim(th.overlay0)),
+        Span::styled(left.to_string(), dim(th.subtext0)),
         Span::styled(" ".repeat(pad), Style::default()),
         Span::styled(right, dim(th.subtext0)),
     ]);
@@ -1120,7 +1120,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 const DOT_ORDER: [u8; 8] = [0x40, 0x80, 0x04, 0x20, 0x02, 0x10, 0x01, 0x08];
 
 fn value_color(th: &Theme, f: f32) -> Color {
-    th.scale_at(0.10 + 0.60 * f.clamp(0.0, 1.0))
+    th.scale_at(0.125 + 0.43 * f.clamp(0.0, 1.0))
 }
 
 fn resample_max(data: &[u64], n: usize) -> Vec<f32> {

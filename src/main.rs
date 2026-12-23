@@ -6,6 +6,7 @@
 //!   goose-tui --snapshot out.svg --tick 90 -> rendu headless (TestBackend) -> SVG
 mod app;
 mod git;
+mod palette;
 mod snapshot;
 mod theme;
 mod ui;
@@ -22,6 +23,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend, TestBackend};
 
 use app::{App, DotStyle};
+use palette::Palette;
 use theme::Theme;
 
 fn main() -> io::Result<()> {
@@ -31,6 +33,7 @@ fn main() -> io::Result<()> {
     let mut cols: u16 = 140;
     let mut rows: u16 = 42;
     let mut style = DotStyle::Blocks;
+    let mut palette_name: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -58,12 +61,18 @@ fn main() -> io::Result<()> {
                     .and_then(|v| DotStyle::parse(v))
                     .unwrap_or(DotStyle::Blocks);
             }
+            "--palette" => {
+                i += 1;
+                palette_name = args.get(i).cloned();
+            }
             "--help" | "-h" => {
                 println!("goose-tui 0.1 — POC Claude Code × SuperSeedr");
                 println!("  goose-tui                                TUI live");
                 println!("  goose-tui --snapshot out.svg [--tick N]  rendu headless en SVG");
                 println!("  options: --cols 140 --rows 42");
                 println!("           --style blocks|braille|stipple|density (rendu des charts/gauges)");
+                println!("           --palette <theme>  (thème Omarchy pour résoudre les couleurs ANSI du snapshot ;");
+                println!("                               défaut : thème Omarchy courant)");
                 return Ok(());
             }
             _ => {}
@@ -72,13 +81,21 @@ fn main() -> io::Result<()> {
     }
 
     if let Some(path) = snapshot_path {
-        return run_snapshot(&path, tick, cols, rows, style);
+        return run_snapshot(&path, tick, cols, rows, style, palette_name);
     }
     run_live(style)
 }
 
-fn run_snapshot(path: &str, tick: u64, cols: u16, rows: u16, style: DotStyle) -> io::Result<()> {
-    let th = Theme::gruvbox_dark();
+fn run_snapshot(
+    path: &str,
+    tick: u64,
+    cols: u16,
+    rows: u16,
+    style: DotStyle,
+    palette_name: Option<String>,
+) -> io::Result<()> {
+    let pal = Palette::load(palette_name.as_deref());
+    let th = Theme::terminal();
     let mut app = App::new(th, true, false, style);
     for _ in 0..tick {
         app.advance();
@@ -86,14 +103,17 @@ fn run_snapshot(path: &str, tick: u64, cols: u16, rows: u16, style: DotStyle) ->
     let backend = TestBackend::new(cols, rows);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
-    let svg = snapshot::buffer_to_svg(terminal.backend().buffer(), th.bg, th.text);
+    let svg = snapshot::buffer_to_svg(terminal.backend().buffer(), &pal);
     std::fs::write(path, svg)?;
-    println!("snapshot écrit: {path} ({cols}x{rows}, tick {tick})");
+    println!(
+        "snapshot écrit: {path} ({cols}x{rows}, tick {tick}, palette ANSI: {} #{:02x}{:02x}{:02x})",
+        pal.name, pal.bg.0, pal.bg.1, pal.bg.2
+    );
     Ok(())
 }
 
 fn run_live(style: DotStyle) -> io::Result<()> {
-    let th = Theme::gruvbox_dark();
+    let th = Theme::terminal();
     let mut app = App::new(th, true, true, style);
 
     enable_raw_mode()?;

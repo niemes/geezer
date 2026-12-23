@@ -1,0 +1,14 @@
+[package]
+name = "goose-tui"
+version = "0.1.0"
+edition = "2024"
+description = "POC: hybrid Claude Code x SuperSeedr terminal UI for goose"
+
+[dependencies]
+ratatui = "0.30"
+crossterm = "0.29"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 2
+strip = true

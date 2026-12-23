@@ -1,0 +1,1123 @@
+//! Rendu ratatui du POC : sidebar | transcript | colonne header/activité/débit + input + footer.
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Sparkline};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::app::{Accent, App, Msg, Role, ToolInfo, ToolStatus, truncate};
+use crate::theme::{self, Theme};
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+const SLASH_SUGGESTIONS: [(&str, &str); 6] = [
+    ("/help", "Afficher l'aide"),
+    ("/mode", "Mode d'approbation des tools"),
+    ("/t dark", "Basculer le thème"),
+    ("/compact", "Compacter le contexte"),
+    ("/clear", "Effacer la conversation"),
+    ("/quit", "Quitter"),
+];
+
+fn spinner(tick: u64) -> &'static str {
+    SPINNER[((tick / 2) % SPINNER.len() as u64) as usize]
+}
+
+fn accent(th: &Theme, a: Accent) -> Color {
+    match a {
+        Accent::Aqua => th.aqua,
+        Accent::Yellow => th.yellow,
+        Accent::Orange => th.orange,
+        Accent::Green => th.green,
+        Accent::Purple => th.purple,
+        Accent::Red => th.red,
+        Accent::Text => th.text,
+        Accent::Subtext => th.subtext0,
+    }
+}
+
+fn fmt_secs(ticks: u64) -> String {
+    let s = ticks / 30;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+fn dim(c: Color) -> Style {
+    Style::default().fg(c)
+}
+
+fn bold(c: Color) -> Style {
+    Style::default().fg(c).add_modifier(Modifier::BOLD)
+}
+
+/// Tronque une string pour qu'elle tienne dans `w` colonnes.
+fn fit(s: &str, w: usize) -> String {
+    let mut out = String::new();
+    let mut cur = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(1);
+        if cur + cw > w {
+            break;
+        }
+        out.push(ch);
+        cur += cw;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Markdown minimal (gras, code inline, titres, bullets) -> spans stylés
+// ---------------------------------------------------------------------------
+
+fn inline_spans(s: &str, th: &Theme, base: Style) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let flush = |cur: &mut String, spans: &mut Vec<Span<'static>>, style: Style| {
+        if !cur.is_empty() {
+            spans.push(Span::styled(std::mem::take(cur), style));
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '`' {
+            flush(&mut cur, &mut spans, base);
+            let mut code = String::new();
+            i += 1;
+            while i < chars.len() && chars[i] != '`' {
+                code.push(chars[i]);
+                i += 1;
+            }
+            spans.push(Span::styled(
+                format!(" {code} "),
+                Style::default().fg(th.orange).bg(th.surface2),
+            ));
+            i += 1;
+            continue;
+        }
+        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            flush(&mut cur, &mut spans, base);
+            let mut text = String::new();
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '*') {
+                text.push(chars[i]);
+                i += 1;
+            }
+            spans.push(Span::styled(
+                text,
+                base.add_modifier(Modifier::BOLD).fg(th.text),
+            ));
+            i += 2;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    flush(&mut cur, &mut spans, base);
+    spans
+}
+
+fn md_line(raw: &str, th: &Theme, base: Style) -> Line<'static> {
+    if let Some(rest) = raw.strip_prefix("## ") {
+        let mut spans = vec![Span::styled("▍ ", bold(th.orange))];
+        spans.extend(inline_spans(rest, th, bold(th.yellow)));
+        return Line::from(spans);
+    }
+    if let Some(rest) = raw.strip_prefix("- ") {
+        let mut spans = vec![Span::styled("  • ", bold(th.aqua))];
+        spans.extend(inline_spans(rest, th, base));
+        return Line::from(spans);
+    }
+    Line::from(inline_spans(raw, th, base))
+}
+
+// ---------------------------------------------------------------------------
+// Wrapping (par largeur d'affichage, en conservant les styles)
+// ---------------------------------------------------------------------------
+
+fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return lines;
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for line in lines {
+        let total: usize = line
+            .spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum();
+        if total <= width {
+            out.push(line);
+            continue;
+        }
+        let mut cur_spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_w = 0usize;
+        for span in line.spans {
+            let style = span.style;
+            let mut buf = String::new();
+            for ch in span.content.chars() {
+                let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+                if cur_w + cw > width && cur_w > 0 {
+                    if !buf.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
+                    }
+                    out.push(Line::from(std::mem::take(&mut cur_spans)));
+                    cur_w = 0;
+                }
+                buf.push(ch);
+                cur_w += cw;
+            }
+            if !buf.is_empty() {
+                cur_spans.push(Span::styled(buf, style));
+            }
+        }
+        if !cur_spans.is_empty() {
+            out.push(Line::from(cur_spans));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Transcript : messages + boîtes d'outils
+// ---------------------------------------------------------------------------
+
+fn box_row(mut spans: Vec<Span<'static>>, border: Color, w: usize, _th: &Theme) -> Line<'static> {
+    let cw = w.saturating_sub(4);
+    let mut used: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if used > cw {
+        // tronque grossièrement le dernier span
+        let extra = used - cw;
+        if let Some(last) = spans.last_mut() {
+            let s = last.content.as_ref();
+            let cut = s.chars().count().saturating_sub(extra);
+            last.content = std::borrow::Cow::Owned(s.chars().take(cut).collect());
+        }
+        used = cw;
+    }
+    let pad = cw.saturating_sub(used);
+    let mut v = vec![Span::styled("│ ", dim(border))];
+    v.extend(spans);
+    v.push(Span::styled(" ".repeat(pad), Style::default()));
+    v.push(Span::styled(" │", dim(border)));
+    Line::from(v)
+}
+
+fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'static>> {
+    let w = width.max(36);
+    let (border, status_txt) = match t.status {
+        ToolStatus::Running => {
+            let elapsed = app.tick.saturating_sub(t.started_tick);
+            let ratio = if t.eta_ticks > 0 {
+                (elapsed as f32 / t.eta_ticks as f32).min(0.995)
+            } else {
+                1.0
+            };
+            (
+                theme::pulse(th.yellow, th.orange, app.tick, 24.0),
+                format!("{} {} · {:.0}%", spinner(app.tick), fmt_secs(elapsed), ratio * 100.0),
+            )
+        }
+        ToolStatus::Done => (th.green, format!("✓ {:.1}s", t.duration_ms as f32 / 1000.0)),
+        ToolStatus::Error => (th.red, "✗ erreur".to_string()),
+    };
+
+    let title = format!(" {} · {} ", t.ext, t.name);
+    let prefix = format!("╭─{title}");
+    let suffix = format!(" {status_txt} ─╮");
+    let fill = w.saturating_sub(
+        UnicodeWidthStr::width(prefix.as_str()) + UnicodeWidthStr::width(suffix.as_str()),
+    );
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    out.push(Line::from(vec![
+        Span::styled(prefix, bold(border)),
+        Span::styled("─".repeat(fill), dim(border)),
+        Span::styled(suffix, bold(border)),
+    ]));
+
+    let cw = w.saturating_sub(4);
+    // ligne d'arguments
+    out.push(box_row(
+        vec![Span::styled(fit(&format!("❯ {}", t.args), cw), dim(th.orange))],
+        border,
+        w,
+        th,
+    ));
+    // sortie
+    for line in &t.output {
+        out.push(box_row(
+            vec![Span::styled(fit(line, cw), dim(th.subtext1))],
+            border,
+            w,
+            th,
+        ));
+    }
+    // barre de progression si en cours
+    if t.status == ToolStatus::Running {
+        let elapsed = app.tick.saturating_sub(t.started_tick);
+        let ratio = if t.eta_ticks > 0 {
+            (elapsed as f32 / t.eta_ticks as f32).min(0.995)
+        } else {
+            1.0
+        };
+        let label = format!("{} compiling · {}", spinner(app.tick), fmt_secs(elapsed));
+        let pct = format!(" {:.0}%", ratio * 100.0);
+        let fixed = UnicodeWidthStr::width(label.as_str())
+            + UnicodeWidthStr::width(pct.as_str())
+            + 3; // " [" + "]"
+        let bar_w = cw.saturating_sub(fixed);
+        if bar_w >= 6 {
+            let filled = (ratio * bar_w as f32) as usize;
+            let spans = vec![
+                Span::styled(label, dim(border)),
+                Span::styled(" [", dim(th.subtext0)),
+                Span::styled("█".repeat(filled), dim(th.aqua)),
+                Span::styled("░".repeat(bar_w.saturating_sub(filled)), dim(th.surface2)),
+                Span::styled("]", dim(th.subtext0)),
+                Span::styled(pct, dim(th.subtext1)),
+            ];
+            out.push(box_row(spans, border, w, th));
+        }
+    }
+    out.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(w.saturating_sub(2))),
+        dim(border),
+    )));
+    out
+}
+
+fn build_transcript(app: &App, width: usize) -> Vec<Line<'static>> {
+    let th = &app.theme;
+    let base = Style::default().fg(th.text);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for m in &app.msgs {
+        match m.role {
+            Role::System => {
+                out.push(Line::from(vec![
+                    Span::styled(" ◆ ", dim(th.aqua)),
+                    Span::styled(truncate(&m.text, width.saturating_sub(4)), dim(th.overlay0)),
+                ]));
+            }
+            Role::User => {
+                out.push(Line::from(""));
+                let mut spans = vec![Span::styled("❯ ", bold(th.orange))];
+                spans.extend(inline_spans(
+                    &m.text,
+                    th,
+                    Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+                ));
+                out.push(Line::from(spans));
+            }
+            Role::Assistant => {
+                out.push(Line::from(""));
+                let raw_lines: Vec<&str> = m.text.split('\n').collect();
+                let last_raw = raw_lines.len().saturating_sub(1);
+                for (i, raw) in raw_lines.iter().enumerate() {
+                    let mut line = md_line(raw, th, base);
+                    if m.streaming && i == last_raw {
+                        let blink = (app.tick / 8) % 2 == 0;
+                        let cursor_col = if blink { th.yellow } else { th.orange };
+                        line.spans.push(Span::styled("▌", dim(cursor_col)));
+                    }
+                    out.push(line);
+                }
+            }
+            Role::Tool => {
+                out.push(Line::from(""));
+                if let Some(t) = &m.tool {
+                    out.extend(tool_box(t, width, app, th));
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Panneaux
+// ---------------------------------------------------------------------------
+
+fn sec_spans(th: &Theme, name: &str) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(" ▍", dim(th.aqua)),
+        Span::styled(name.to_string(), Style::default().fg(th.overlay0).add_modifier(Modifier::BOLD)),
+    ]
+}
+
+fn short_ext(name: &str) -> &str {
+    match name {
+        "extensionmanager" => "ext.mgr",
+        "code_execution" => "code.exec",
+        other => other,
+    }
+}
+
+fn fmt_tok(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f32 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Hélice d'ADN animée en braille (double brin + barreaux), façon `helix_exchange`
+/// de SuperSeedr. La vitesse de rotation suit le débit de tokens.
+fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let border = theme::pulse(th.purple, th.aqua, app.tick, 90.0);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(border))
+        .title(Line::from(vec![
+            Span::styled(" ∿ ", bold(border)),
+            Span::styled("HELIX", bold(th.text)),
+            Span::styled(" · flux E/S", dim(th.overlay0)),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let w = inner.width as usize;
+    let h = inner.height as usize;
+    if w < 10 || h < 2 {
+        return;
+    }
+
+    let dw = w * 2; // points braille en largeur
+    let dh = h * 4;
+    let mut bits = vec![0u8; w * h];
+
+    let set = |bits: &mut Vec<u8>, dx: usize, dy: isize| {
+        if dx >= dw || dy < 0 || dy as usize >= dh {
+            return;
+        }
+        let (dx, dy) = (dx, dy as usize);
+        let bit = match (dx % 2, dy % 4) {
+            (0, 0) => 0x01,
+            (0, 1) => 0x02,
+            (0, 2) => 0x04,
+            (1, 0) => 0x08,
+            (1, 1) => 0x10,
+            (1, 2) => 0x20,
+            (0, 3) => 0x40,
+            (1, 3) => 0x80,
+            _ => 0,
+        };
+        bits[(dy / 4) * w + dx / 2] |= bit;
+    };
+
+    // La vitesse de rotation dépend du débit (tok/s) : l'hélice "s'agite" quand ça streame.
+    let speed = 0.055 + app.tok_now as f32 / 650.0;
+    let phase = app.tick as f32 * speed;
+    let mid = (dh as f32 - 1.0) / 2.0;
+    let amp = (dh as f32 / 2.0 - 2.5).max(1.0);
+    let k = 1.45 * std::f32::consts::TAU / dw as f32;
+
+    for dx in 0..dw {
+        let t = k * dx as f32 + phase;
+        let y1 = mid + amp * t.sin();
+        let y2 = mid - amp * t.sin();
+        for y in [y1, y2] {
+            let lo = y.floor() as isize;
+            set(&mut bits, dx, lo);
+            set(&mut bits, dx, lo + 1);
+        }
+        // barreaux entre les deux brins (pointillés)
+        if dx % 9 == 4 {
+            let (ya, yb) = if y1 < y2 { (y1, y2) } else { (y2, y1) };
+            let mut y = ya.round() as isize + 2;
+            let end = yb.round() as isize - 1;
+            while y < end {
+                set(&mut bits, dx, y);
+                y += 2;
+            }
+        }
+    }
+
+    for cy in 0..h {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut cur = String::new();
+        let mut cur_col: Option<Color> = None;
+        for cx in 0..w {
+            let b = bits[cy * w + cx];
+            let ch = if b == 0 {
+                ' '
+            } else {
+                char::from_u32(0x2800 + b as u32).unwrap_or(' ')
+            };
+            // dégradé qui glisse le long de l'hélice + dans le temps
+            let grad = cx as f32 / w as f32 * 0.85 + app.tick as f32 / 180.0;
+            let col = th.scale_at(grad);
+            if cur_col == Some(col) {
+                cur.push(ch);
+            } else {
+                if !cur.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut cur), dim(cur_col.unwrap_or(th.text))));
+                }
+                cur.push(ch);
+                cur_col = Some(col);
+            }
+        }
+        if !cur.is_empty() {
+            spans.push(Span::styled(cur, dim(cur_col.unwrap_or(th.text))));
+        }
+        let r = Rect {
+            x: inner.x,
+            y: inner.y + cy as u16,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(Line::from(spans)), r);
+    }
+}
+
+fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ◈ ", dim(th.aqua)),
+            Span::styled("SESSION", bold(th.text)),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let w = inner.width as usize;
+    let max_y = inner.y + inner.height;
+    let mut y = inner.y;
+
+    let put = |frame: &mut Frame, lines: Vec<Line<'static>>, y: &mut u16| {
+        if *y >= max_y {
+            return;
+        }
+        let h = (lines.len() as u16).min(max_y - *y);
+        let r = Rect {
+            x: inner.x,
+            y: *y,
+            width: inner.width,
+            height: h,
+        };
+        frame.render_widget(Paragraph::new(lines), r);
+        *y += h;
+    };
+
+    // --- SESSION ---------------------------------------------------------
+    let mut l1 = sec_spans(th, "SESSION ");
+    l1.push(Span::styled(fit("goose-hybrid-poc", 18), bold(th.text)));
+    put(frame, vec![Line::from(l1)], &mut y);
+    put(
+        frame,
+        vec![Line::from(vec![
+            Span::styled(format!("  #{}", app.session), dim(th.overlay0)),
+            Span::styled(
+                format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
+                dim(th.subtext1),
+            ),
+        ])],
+        &mut y,
+    );
+    put(frame, vec![Line::from("")], &mut y);
+
+    // --- HELIX (hélice d'ADN animée) --------------------------------------
+    let hh = 8u16.min(max_y.saturating_sub(y));
+    if hh >= 4 {
+        draw_helix(
+            frame,
+            Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: hh,
+            },
+            app,
+        );
+        y += hh;
+    }
+    put(frame, vec![Line::from("")], &mut y);
+
+    // --- MODÈLE ----------------------------------------------------------
+    let think = if app.thinking_enabled {
+        format!("think {}", fmt_tok(app.thinking_tokens))
+    } else {
+        "think off".to_string()
+    };
+    let mut eff: Vec<Span<'static>> = vec![Span::styled(
+        "  EFFORT ",
+        Style::default().fg(th.overlay0).add_modifier(Modifier::BOLD),
+    )];
+    for i in 0..5u8 {
+        let on = i < app.effort;
+        eff.push(Span::styled(
+            if on { "▰" } else { "▱" },
+            dim(if on { th.green } else { th.surface2 }),
+        ));
+    }
+    eff.push(Span::styled(format!(" {}", app.effort_label), bold(th.yellow)));
+    put(
+        frame,
+        vec![
+            Line::from(sec_spans(th, "MODÈLE")),
+            Line::from(Span::styled(
+                format!("  {}", fit(app.model, w.saturating_sub(2))),
+                bold(th.yellow),
+            )),
+            Line::from(vec![
+                Span::styled(format!("  {}", fit(app.provider, 14)), dim(th.subtext0)),
+                Span::styled(format!(" · {think}"), dim(th.overlay0)),
+            ]),
+            Line::from(eff),
+        ],
+        &mut y,
+    );
+    put(frame, vec![Line::from("")], &mut y);
+
+    // --- CONTEXTE ---------------------------------------------------------
+    let ratio = app.context_used as f32 / app.context_limit.max(1) as f32;
+    let bar_w = w.saturating_sub(2).min(28);
+    let filled = ((ratio * bar_w as f32).round() as usize).min(bar_w);
+    let bar_col = if ratio > 0.85 {
+        th.red
+    } else if ratio > 0.65 {
+        th.yellow
+    } else {
+        th.green
+    };
+    let mut ctx_label = sec_spans(th, "CONTEXTE ");
+    ctx_label.push(Span::styled(
+        format!("{:.1}k/{:.1}k", app.context_used as f32 / 1000.0, app.context_limit as f32 / 1000.0),
+        bold(th.text),
+    ));
+    ctx_label.push(Span::styled(format!(" · {:.0}%", ratio * 100.0), dim(th.subtext1)));
+    put(
+        frame,
+        vec![
+            Line::from(ctx_label),
+            Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled("█".repeat(filled), dim(bar_col)),
+                Span::styled("░".repeat(bar_w - filled), dim(th.surface2)),
+            ]),
+        ],
+        &mut y,
+    );
+    put(frame, vec![Line::from("")], &mut y);
+
+    // --- GIT --------------------------------------------------------------
+    let g = &app.git;
+    let mut g1 = sec_spans(th, "GIT ");
+    g1.push(Span::styled(format!(" {}", fit(&g.repo, 18)), bold(th.text)));
+    put(frame, vec![Line::from(g1)], &mut y);
+
+    let mut g2: Vec<Span<'static>> = vec![Span::styled(
+        format!("  ⎇ {}", fit(&g.branch, 14)),
+        dim(th.purple),
+    )];
+    if g.dirty {
+        g2.push(Span::styled(" ●", dim(th.yellow)));
+    }
+    if g.ahead > 0 || g.behind > 0 {
+        g2.push(Span::styled(format!(" ↑{} ↓{}", g.ahead, g.behind), dim(th.subtext0)));
+    }
+    let commit = if g.commit.is_empty() {
+        "aucun commit".to_string()
+    } else {
+        g.commit.clone()
+    };
+    put(
+        frame,
+        vec![
+            Line::from(g2),
+            Line::from(vec![
+                Span::styled(
+                    format!("  ±{} fichier{}", g.changed, if g.changed > 1 { "s" } else { "" }),
+                    dim(th.subtext1),
+                ),
+                Span::styled(format!(" · +{} ", g.added), dim(th.green)),
+                Span::styled(format!("−{}", g.removed), dim(th.red)),
+            ]),
+            Line::from(Span::styled(
+                format!("  {}", fit(&commit, w.saturating_sub(2))),
+                dim(th.overlay0),
+            )),
+        ],
+        &mut y,
+    );
+
+    // --- MODE d'approbation ----------------------------------------------
+    let mut mode_line = sec_spans(th, "MODE ");
+    mode_line.push(Span::styled(" ▸▸ ", bold(th.aqua)));
+    mode_line.push(Span::styled(
+        format!(" {} ", app.mode),
+        Style::default().fg(th.bg).bg(th.aqua).add_modifier(Modifier::BOLD),
+    ));
+    put(frame, vec![Line::from(mode_line)], &mut y);
+
+    // --- EXTENSIONS (compact 2 colonnes) ---------------------------------
+    let enabled: Vec<&str> = app
+        .extensions
+        .iter()
+        .filter(|e| e.enabled)
+        .map(|e| short_ext(e.name))
+        .collect();
+    let disabled: Vec<&str> = app
+        .extensions
+        .iter()
+        .filter(|e| !e.enabled)
+        .map(|e| short_ext(e.name))
+        .collect();
+    let mut ext_title = sec_spans(th, "EXTENSIONS ");
+    ext_title.push(Span::styled(
+        format!("{}/{}", enabled.len(), app.extensions.len()),
+        dim(th.subtext1),
+    ));
+    let mut ext_lines: Vec<Line<'static>> = vec![Line::from(ext_title)];
+    for pair in enabled.chunks(2) {
+        let mut spans: Vec<Span<'static>> = vec![Span::styled("  ", Style::default())];
+        for (i, name) in pair.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled("  ", Style::default()));
+            }
+            spans.push(Span::styled("● ", dim(th.green)));
+            spans.push(Span::styled(format!("{:<10}", fit(name, 10)), dim(th.text)));
+        }
+        ext_lines.push(Line::from(spans));
+    }
+    if !disabled.is_empty() {
+        let shown: Vec<&str> = disabled.iter().take(2).copied().collect();
+        let extra = disabled.len().saturating_sub(2);
+        let mut txt = format!("  ○ {}", shown.join(" · "));
+        if extra > 0 {
+            txt.push_str(&format!(" +{extra}"));
+        }
+        ext_lines.push(Line::from(Span::styled(txt, dim(th.overlay0))));
+    }
+    put(frame, ext_lines, &mut y);
+
+    put(frame, vec![Line::from("")], &mut y);
+
+    // --- TODO -------------------------------------------------------------
+    let done = app.todos.iter().filter(|t| t.done).count();
+    let mut todo_title = sec_spans(th, "TODO ");
+    todo_title.push(Span::styled(
+        format!("{}/{}", done, app.todos.len()),
+        dim(th.subtext1),
+    ));
+    let mut todo_lines: Vec<Line<'static>> = vec![Line::from(todo_title)];
+    for t in &app.todos {
+        todo_lines.push(Line::from(vec![
+            Span::styled("  ", Style::default()),
+            Span::styled(if t.done { "✓ " } else { "○ " }, dim(if t.done { th.green } else { th.overlay0 })),
+            Span::styled(
+                fit(t.text, w.saturating_sub(4)),
+                dim(if t.done { th.subtext0 } else { th.text }),
+            ),
+        ]));
+    }
+    put(frame, todo_lines, &mut y);
+}
+
+fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let follow_txt = if app.follow {
+        " ⟳ suivi ".to_string()
+    } else {
+        format!(" ↑ scroll {} lignes ", app.scroll_back)
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ◉ ", dim(th.aqua)),
+            Span::styled("CONVERSATION", bold(th.text)),
+        ]))
+        .title_bottom(Line::from(Span::styled(follow_txt, dim(th.overlay0))).right_aligned());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = wrap_lines(build_transcript(app, inner.width as usize), inner.width as usize);
+    let total = lines.len();
+    let view = inner.height as usize;
+    let max_off = total.saturating_sub(view);
+    let off = if app.follow {
+        max_off
+    } else {
+        max_off.saturating_sub(app.scroll_back.min(max_off))
+    };
+    let paragraph = Paragraph::new(lines).scroll((off as u16, 0));
+    frame.render_widget(paragraph, inner);
+
+    // léger indicateur de position en bas à gauche du bloc
+    if total > view {
+        let pos = format!(" {} / {} lignes ", off + view, total);
+        let r = Rect {
+            x: area.x + 2,
+            y: area.y + area.height.saturating_sub(1),
+            width: (UnicodeWidthStr::width(pos.as_str()) as u16).min(area.width.saturating_sub(4)),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(pos, dim(th.overlay0))))
+                .style(Style::default().bg(th.bg)),
+            r,
+        );
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let busy = app.is_busy();
+    let pulse_col = theme::pulse(th.aqua, th.yellow, app.tick, 48.0);
+    let chip = if busy {
+        format!(" {} EN DIRECT ", spinner(app.tick))
+    } else {
+        " ● prêt ".to_string()
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(pulse_col))
+        .style(Style::default().bg(th.surface1))
+        .title(Line::from(vec![
+            Span::styled(" ◆ ", dim(pulse_col)),
+            Span::styled("GOOSE.HYBRID", bold(th.text)),
+        ]))
+        .title(Line::from(Span::styled(chip, bold(pulse_col))).right_aligned());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Logo 3 lignes "GOOSE" en blocs, gradient animé
+    let glyphs: [[&str; 3]; 5] = [
+        ["▄▀▀▀", "█ ▀█", "▀▀▀▀"], // G
+        ["▄▀▀▄", "█  █", "▀▀▀▀"], // O
+        ["▄▀▀▄", "█  █", "▀▀▀▀"], // O
+        ["▄▀▀▀", "▀▀▀▄", "▀▀▀▀"], // S
+        ["█▀▀▀", "█▀▀ ", "▀▀▀▀"], // E
+    ];
+    let logo_w = 5 * 5 - 1; // 5 lettres de 4 cols + 1 espace
+    let pad = (inner.width as usize).saturating_sub(logo_w) / 2;
+    for row in 0..3 {
+        let mut spans: Vec<Span<'static>> = vec![Span::styled(" ".repeat(pad), Style::default())];
+        let mut col = 0usize;
+        for (li, letter) in glyphs.iter().enumerate() {
+            for ch in letter[row].chars() {
+                let t = (col as f32 + pad as f32) / 30.0 + (app.tick as f32 / 60.0);
+                spans.push(Span::styled(
+                    ch.to_string(),
+                    Style::default().fg(th.scale_at(t)).add_modifier(Modifier::BOLD),
+                ));
+                col += 1;
+            }
+            if li + 1 < glyphs.len() {
+                spans.push(Span::styled(" ", Style::default()));
+                col += 1;
+            }
+        }
+        let r = Rect {
+            x: inner.x,
+            y: inner.y + row as u16,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(Line::from(spans)), r);
+    }
+
+    // ligne modèle
+    let model_line = Line::from(vec![
+        Span::styled(fit(app.model, 19), bold(th.yellow)),
+        Span::styled(format!(" · {}", fit(app.provider, 12)), dim(th.subtext0)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(model_line),
+        Rect { x: inner.x, y: inner.y + 4, width: inner.width, height: 1 },
+    );
+
+    // ligne statut
+    let status_col = if busy {
+        theme::pulse(th.yellow, th.orange, app.tick, 20.0)
+    } else {
+        th.overlay0
+    };
+    let status_word = match app.phase() {
+        "tool" => "outil",
+        "stream" => "réflexion",
+        _ => "prêt",
+    };
+    let status_line = Line::from(vec![
+        Span::styled(" ", Style::default()),
+        Span::styled(format!("{} ", spinner(app.tick)), dim(status_col)),
+        Span::styled(status_word.to_string(), dim(status_col)),
+        Span::styled(format!(" · {} tok/s", app.tok_now), dim(th.green)),
+        Span::styled(format!(" · ${:.4}", app.cost_usd), dim(th.yellow)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(status_line),
+        Rect { x: inner.x, y: inner.y + 5, width: inner.width, height: 1 },
+    );
+
+    // mini sparkline dans le header
+    if inner.height > 7 {
+        let spark_area = Rect {
+            x: inner.x + 1,
+            y: inner.y + 6,
+            width: inner.width.saturating_sub(2),
+            height: inner.height.saturating_sub(6),
+        };
+        let spark = Sparkline::default()
+            .data(app.tok_hist.iter().copied())
+            .max(80)
+            .style(Style::default().fg(th.green).bg(th.surface1));
+        frame.render_widget(spark, spark_area);
+    }
+}
+
+fn draw_activity(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ⚡ ", dim(th.yellow)),
+            Span::styled("ACTIVITÉ", bold(th.text)),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let max_lines = inner.height as usize;
+    let start = app.activity.len().saturating_sub(max_lines);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for a in &app.activity[start..] {
+        let width_avail = (inner.width as usize).saturating_sub(9);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" +{:>5.1}s ", a.tick as f32 / 30.0), dim(th.overlay0)),
+            Span::styled(format!("{} ", a.glyph), dim(accent(th, a.accent))),
+            Span::styled(truncate(&a.text, width_avail), dim(th.subtext1)),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_throughput(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ∿ ", dim(th.green)),
+            Span::styled("DÉBIT · TOKENS/S", bold(th.text)),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let hist = &app.tok_hist;
+    let peak = hist.iter().copied().max().unwrap_or(0);
+    let avg = if hist.is_empty() {
+        0
+    } else {
+        hist.iter().sum::<u64>() / hist.len() as u64
+    };
+
+    let spark_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: inner.height.saturating_sub(1),
+    };
+    let spark = Sparkline::default()
+        .data(hist.iter().copied())
+        .max(80)
+        .style(Style::default().fg(th.green).bg(th.bg));
+    frame.render_widget(spark, spark_area);
+
+    let info = Line::from(vec![
+        Span::styled(" pic ", dim(th.overlay0)),
+        Span::styled(peak.to_string(), bold(th.yellow)),
+        Span::styled(" · moy ", dim(th.overlay0)),
+        Span::styled(avg.to_string(), dim(th.subtext1)),
+        Span::styled(" · now ", dim(th.overlay0)),
+        Span::styled(format!("{} tok/s", app.tok_now), bold(th.green)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(info),
+        Rect {
+            x: inner.x,
+            y: inner.y + inner.height.saturating_sub(1),
+            width: inner.width,
+            height: 1,
+        },
+    );
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
+    let th = &app.theme;
+    let border_col = if app.input.starts_with('/') {
+        th.yellow
+    } else if !app.input.is_empty() {
+        th.aqua
+    } else {
+        th.border
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(border_col))
+        .title(Line::from(vec![
+            Span::styled(" ✎ ", bold(th.aqua)),
+            Span::styled("MESSAGE", bold(th.text)),
+        ]))
+        .title_bottom(
+            Line::from(Span::styled(
+                " Entrée envoyer · PgUp/PgDn défiler · Ctrl+C quitter ",
+                dim(th.overlay0),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut spans: Vec<Span<'static>> = vec![Span::styled("❯ ", bold(th.orange))];
+    if app.input.is_empty() {
+        spans.push(Span::styled(
+            "Écris un message à goose…",
+            Style::default().fg(th.overlay0).add_modifier(Modifier::ITALIC),
+        ));
+    } else {
+        spans.push(Span::styled(app.input.clone(), Style::default().fg(th.text)));
+        let blink = (app.tick / 8) % 2 == 0;
+        spans.push(Span::styled(
+            "▌",
+            dim(if blink { th.yellow } else { th.bg }),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+
+    if app.live {
+        let x = inner.x + 2 + UnicodeWidthStr::width(app.input.as_str()) as u16;
+        let x = x.min(inner.x + inner.width.saturating_sub(1));
+        Some((x, inner.y))
+    } else {
+        None
+    }
+}
+
+fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
+    let th = &app.theme;
+    let typed = app.input.trim_start();
+    let matches: Vec<&(&str, &str)> = SLASH_SUGGESTIONS
+        .iter()
+        .filter(|(cmd, _)| cmd.starts_with(typed) || typed == "/")
+        .collect();
+    if matches.is_empty() {
+        return;
+    }
+    let n = matches.len().min(5);
+    let height = (n + 2) as u16;
+    let width = 46u16.min(frame.area().width);
+    let x = input_area.x + 2;
+    let y = input_area.y.saturating_sub(height);
+    let popup = Rect { x, y: y.max(frame.area().y), width, height };
+
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.yellow))
+        .style(Style::default().bg(th.surface1))
+        .title(Line::from(vec![
+            Span::styled(" ⌘ ", dim(th.yellow)),
+            Span::styled("COMMANDES", bold(th.text)),
+        ]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, (cmd, desc)) in matches.iter().take(n).enumerate() {
+        let highlight = i == 0;
+        let style = if highlight {
+            Style::default().fg(th.bg).bg(th.aqua).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.text)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if highlight { " ▸ " } else { "   " }.to_string(), style),
+            Span::styled(format!("{:<10}", cmd), style),
+            Span::styled(format!(" {}", desc), if highlight { style } else { dim(th.subtext0) }),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let left = " ◈ goose-tui 0.1 — POC Claude Code × SuperSeedr";
+    let right = format!(
+        "session #{} · {} · {} ",
+        app.session, app.provider, app.model
+    );
+    let total = area.width as usize;
+    let lw = UnicodeWidthStr::width(left);
+    let rw = UnicodeWidthStr::width(right.as_str());
+    let pad = total.saturating_sub(lw + rw);
+    let line = Line::from(vec![
+        Span::styled(left.to_string(), dim(th.overlay0)),
+        Span::styled(" ".repeat(pad), Style::default()),
+        Span::styled(right, dim(th.subtext0)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+// ---------------------------------------------------------------------------
+// Entrée principale de rendu
+// ---------------------------------------------------------------------------
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let th = &app.theme;
+    // fond global
+    frame.render_widget(Block::default().style(Style::default().bg(th.bg)), area);
+
+    let rows = Layout::vertical([
+        Constraint::Min(12),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let body = rows[0];
+    let input_area = rows[1];
+    let footer = rows[2];
+
+    let cols = Layout::horizontal([
+        Constraint::Length(30),
+        Constraint::Min(40),
+        Constraint::Length(36),
+    ])
+    .split(body);
+
+    draw_sidebar(frame, cols[0], app);
+    draw_chat(frame, cols[1], app);
+
+    let right = Layout::vertical([
+        Constraint::Length(11),
+        Constraint::Length(12),
+        Constraint::Min(6),
+    ])
+    .split(cols[2]);
+    draw_header(frame, right[0], app);
+    draw_activity(frame, right[1], app);
+    draw_throughput(frame, right[2], app);
+
+    let cursor = draw_input(frame, input_area, app);
+    if app.input.starts_with('/') {
+        draw_slash_popup(frame, input_area, app);
+    }
+    draw_footer(frame, footer, app);
+
+    if let Some((x, y)) = cursor {
+        if !app.input.starts_with('/') {
+            frame.set_cursor_position((x, y));
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _alignment_hint(_: Alignment, _: Msg) {}

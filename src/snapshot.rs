@@ -24,7 +24,6 @@ pub fn buffer_to_svg(buf: &Buffer, pal: &Palette) -> String {
     let width = PAD * 2 + cols * CW;
     let height = PAD * 2 + rows * CH;
     let base_bg = hex(pal.bg);
-    let base_fg = hex(pal.fg);
 
     let mut s = String::new();
     s.push_str(&format!(

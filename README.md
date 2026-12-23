@@ -20,8 +20,9 @@ cargo run --release                 # TUI live (30 fps, interactif)
 ./target/release/goose-tui --help
 ```
 
-Option visuelle : `--style blocks|braille|stipple|density` (rendu des charts/gauges :
-blocs pleins, courbes braille, barres en points, matrice de densité).
+Option visuelle : `--style mix|blocks|braille|stipple|density` — défaut **mix** :
+sparklines/charts en **braille** (petits points) + gauges et barres de chargement
+(tools dans le chat, contexte, effort) en **densité** (points pleins).
 
 Raccourcis : taper un message + `Entrée` (réponse simulée), `PgUp`/`PgDn` pour scroller
 (ça décroche le « suivi », `End` pour recoller en bas), `Ctrl+C` pour quitter.

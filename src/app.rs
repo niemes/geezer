@@ -9,6 +9,8 @@ use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DotStyle {
+    /// Défaut : charts (sparklines) en braille + gauges/loadings en densité.
+    Mix,
     Blocks,
     Braille,
     Stipple,
@@ -18,6 +20,7 @@ pub enum DotStyle {
 impl DotStyle {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "mix" => Some(Self::Mix),
             "blocks" => Some(Self::Blocks),
             "braille" => Some(Self::Braille),
             "stipple" => Some(Self::Stipple),

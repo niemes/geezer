@@ -32,7 +32,7 @@ fn main() -> io::Result<()> {
     let mut tick: u64 = 90;
     let mut cols: u16 = 140;
     let mut rows: u16 = 42;
-    let mut style = DotStyle::Blocks;
+    let mut style = DotStyle::Mix;
     let mut palette_name: Option<String> = None;
 
     let mut i = 1;
@@ -59,7 +59,7 @@ fn main() -> io::Result<()> {
                 style = args
                     .get(i)
                     .and_then(|v| DotStyle::parse(v))
-                    .unwrap_or(DotStyle::Blocks);
+                    .unwrap_or(DotStyle::Mix);
             }
             "--palette" => {
                 i += 1;
@@ -70,7 +70,8 @@ fn main() -> io::Result<()> {
                 println!("  goose-tui                                TUI live");
                 println!("  goose-tui --snapshot out.svg [--tick N]  rendu headless en SVG");
                 println!("  options: --cols 140 --rows 42");
-                println!("           --style blocks|braille|stipple|density (rendu des charts/gauges)");
+                println!("           --style mix|blocks|braille|stipple|density");
+                println!("               mix (défaut) = charts en braille + gauges/loadings en densité");
                 println!("           --palette <theme>  (thème Omarchy pour résoudre les couleurs ANSI du snapshot ;");
                 println!("                               défaut : thème Omarchy courant)");
                 return Ok(());

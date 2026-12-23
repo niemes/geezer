@@ -1222,7 +1222,8 @@ fn draw_spark(
                 .style(Style::default().fg(th.green).bg(bg));
             frame.render_widget(spark, area);
         }
-        DotStyle::Braille => {
+        // Mix : les sparklines/charts sont en braille (petits points, courbe lisible).
+        DotStyle::Braille | DotStyle::Mix => {
             // Courbe en braille (2x4 points par cellule), interpolation linéaire.
             let dw = w * 2;
             let dh = h * 4;
@@ -1372,7 +1373,8 @@ fn gauge_spans(
                 Span::styled("·".repeat(width - dots), dim(th.overlay0)),
             ]
         }
-        DotStyle::Density => {
+        // Mix : gauges & barres de chargement (tools dans le chat) en densité, "plein".
+        DotStyle::Density | DotStyle::Mix => {
             let k = (v * 8.0).round() as usize;
             let bits = DOT_ORDER.iter().take(k).fold(0u8, |acc, b| acc | b);
             let ch = if bits == 0 {

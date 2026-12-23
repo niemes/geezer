@@ -253,7 +253,7 @@ impl App {
             tool: Some(ToolInfo {
                 ext: "developer".into(),
                 name: "shell".into(),
-                args: "$ ls -la ~/Projects/goose-tui".into(),
+                args: "$ ls -la ~/Projects/geezer".into(),
                 output: vec![
                     "total 24".into(),
                     "Cargo.toml   src/   target/   README.md".into(),
@@ -344,10 +344,10 @@ impl App {
             tool: Some(ToolInfo {
                 ext: "developer".into(),
                 name: "shell".into(),
-                args: "$ cargo build --release -p goose-tui".into(),
+                args: "$ cargo build --release -p geezer".into(),
                 output: vec![
                     "   Compiling ratatui v0.30.2".into(),
-                    "   Compiling goose-tui v0.1.0".into(),
+                    "   Compiling geezer v0.1.0".into(),
                 ],
                 status: ToolStatus::Running,
                 started_tick: self.tick,

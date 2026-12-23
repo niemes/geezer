@@ -501,7 +501,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
 
     // --- SESSION ---------------------------------------------------------
     let mut l1 = sec_spans(th, "SESSION ");
-    l1.push(Span::styled(fit("goose-hybrid-poc", 18), bold(th.text)));
+    l1.push(Span::styled(fit("geezer", 18), bold(th.text)));
     put(frame, vec![Line::from(l1)], &mut y);
     put(
         frame,
@@ -783,21 +783,22 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         .style(Style::default().bg(th.surface1))
         .title(Line::from(vec![
             Span::styled(" ◆ ", dim(pulse_col)),
-            Span::styled("GOOSE.HYBRID", bold(th.text)),
+            Span::styled("GEEZER", bold(th.text)),
         ]))
         .title(Line::from(Span::styled(chip, bold(pulse_col))).right_aligned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     // Logo 3 lignes "GOOSE" en blocs, gradient animé
-    let glyphs: [[&str; 3]; 5] = [
+    let glyphs: [[&str; 3]; 6] = [
         ["▄▀▀▀", "█ ▀█", "▀▀▀▀"], // G
-        ["▄▀▀▄", "█  █", "▀▀▀▀"], // O
-        ["▄▀▀▄", "█  █", "▀▀▀▀"], // O
-        ["▄▀▀▀", "▀▀▀▄", "▀▀▀▀"], // S
         ["█▀▀▀", "█▀▀ ", "▀▀▀▀"], // E
+        ["█▀▀▀", "█▀▀ ", "▀▀▀▀"], // E
+        ["▀▀▀▄", "▄▀▀ ", "▀▀▀▀"], // Z
+        ["█▀▀▀", "█▀▀ ", "▀▀▀▀"], // E
+        ["█▀▀▄", "█▀▀▄", "▀  ▀"], // R
     ];
-    let logo_w = 5 * 5 - 1; // 5 lettres de 4 cols + 1 espace
+    let logo_w = 6 * 5 - 1; // 6 lettres de 4 cols + 1 espace
     let pad = (inner.width as usize).saturating_sub(logo_w) / 2;
     for row in 0..3 {
         let mut spans: Vec<Span<'static>> = vec![Span::styled(" ".repeat(pad), Style::default())];
@@ -1042,7 +1043,7 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let left = " ◈ goose-tui 0.1 — POC Claude Code × SuperSeedr";
+    let left = " ◈ geezer 0.1 — custom goose TUI · Claude Code × SuperSeedr";
     let right = format!(
         "session #{} · {} · {} ",
         app.session, app.provider, app.model

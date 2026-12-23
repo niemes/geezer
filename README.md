@@ -1,4 +1,4 @@
-# goose-tui — POC « Claude Code × SuperSeedr »
+# geezer — custom goose TUI « Claude Code × SuperSeedr »
 
 Proof of concept d'une UI terminal pour goose : le côté épuré et inline de Claude Code
 (transcript qui défile, input en bas) + le côté spectaculaire de SuperSeedr
@@ -12,12 +12,14 @@ Proof of concept d'une UI terminal pour goose : le côté épuré et inline de C
 - cartouche modèle : effort ▰▰▰▰▱, thinking tokens, provider
 - contexte (gauge + %), git réel (branche, dirty, ±fichiers, +/−, commit), mode d'approbation
 
+![preview](preview.png)
+
 ## Lancer
 
 ```bash
-cd ~/Projects/goose-tui
+cd ~/Projects/geezer
 cargo run --release                 # TUI live (30 fps, interactif)
-./target/release/goose-tui --help
+./target/release/geezer --help
 ```
 
 Option visuelle : `--style mix|blocks|braille|stipple|density` — défaut **mix** :
@@ -30,7 +32,7 @@ Raccourcis : taper un message + `Entrée` (réponse simulée), `PgUp`/`PgDn` pou
 ## Captures headless (sans terminal)
 
 ```bash
-./target/release/goose-tui --snapshot out/snap.svg --tick 90
+./target/release/geezer --snapshot out/snap.svg --tick 90
 rsvg-convert -w 1500 out/snap.svg -o out/snap.png
 # --tick avance la simulation dans le temps (animation, streaming, tool en cours…)
 # --cols / --rows pour changer la taille (défaut 140x42)
@@ -86,9 +88,9 @@ cyclent dans l'échelle de couleurs du terminal.
 L'export SVG résout les couleurs ANSI avec le `colors.toml` du thème Omarchy :
 
 ```bash
-./target/release/goose-tui --snapshot out/x.svg --tick 90            # thème courant
-./target/release/goose-tui --snapshot out/x.svg --tick 90 --palette gruvbox
-./target/release/goose-tui --snapshot out/x.svg --tick 90 --palette nord
+./target/release/geezer --snapshot out/x.svg --tick 90            # thème courant
+./target/release/geezer --snapshot out/x.svg --tick 90 --palette gruvbox
+./target/release/geezer --snapshot out/x.svg --tick 90 --palette nord
 ```
 
 `out/compare-themes.png` : le même écran en rose-pine (clair), gruvbox, nord et kanagawa.
@@ -99,7 +101,7 @@ Ce crate est volontairement **isolé du fork** : la seule pièce simulée est `s
 (`App::advance()` / `start_reply()` fabriquent les événements). Dans le fork
 `aaif-goose/goose` :
 
-1. nouveau crate `crates/goose-tui` (ce code) dans le workspace — `goose-cli` reste intact,
+1. nouveau crate `crates/geezer` (ce code) dans le workspace — `goose-cli` reste intact,
    `goose update` n'écrase rien ;
 2. ajouter `ratatui = "0.30"` dans `Cargo.toml` (crossterm 0.29 est déjà là, même backend) ;
 3. remplacer `app.rs` par un adaptateur qui consomme le flux `AgentEvent`

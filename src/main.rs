@@ -1,9 +1,9 @@
 #![allow(dead_code)]
-//! goose-tui — POC d'une UI hybride Claude Code × SuperSeedr pour goose.
+//! geezer — custom goose TUI : UI hybride Claude Code × SuperSeedr (ANSI, suit le thème du terminal).
 //!
 //! Modes :
-//!   goose-tui                              -> TUI live (30 fps, interactif)
-//!   goose-tui --snapshot out.svg --tick 90 -> rendu headless (TestBackend) -> SVG
+//!   geezer                                 -> TUI live (30 fps, interactif)
+//!   geezer --snapshot out.svg --tick 90    -> rendu headless (TestBackend) -> SVG
 mod app;
 mod git;
 mod palette;
@@ -66,9 +66,9 @@ fn main() -> io::Result<()> {
                 palette_name = args.get(i).cloned();
             }
             "--help" | "-h" => {
-                println!("goose-tui 0.1 — POC Claude Code × SuperSeedr");
-                println!("  goose-tui                                TUI live");
-                println!("  goose-tui --snapshot out.svg [--tick N]  rendu headless en SVG");
+                println!("geezer 0.1 — custom goose TUI (Claude Code × SuperSeedr)");
+                println!("  geezer                                   TUI live");
+                println!("  geezer --snapshot out.svg [--tick N]     rendu headless en SVG");
                 println!("  options: --cols 140 --rows 42");
                 println!("           --style mix|blocks|braille|stipple|density");
                 println!("               mix (défaut) = charts en braille + gauges/loadings en densité");

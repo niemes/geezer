@@ -411,6 +411,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "geezer"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "ratatui",
+ "unicode-width",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -441,15 +450,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 7.2.0",
-]
-
-[[package]]
-name = "goose-tui"
-version = "0.1.0"
-dependencies = [
- "crossterm",
- "ratatui",
- "unicode-width",
 ]
 
 [[package]]

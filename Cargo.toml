@@ -1,8 +1,8 @@
 [package]
-name = "goose-tui"
+name = "geezer"
 version = "0.1.0"
 edition = "2024"
-description = "POC: hybrid Claude Code x SuperSeedr terminal UI for goose"
+description = "geezer - custom goose TUI (Claude Code x SuperSeedr), ANSI theme-aware"
 
 [dependencies]
 ratatui = "0.30"

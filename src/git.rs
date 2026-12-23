@@ -44,8 +44,8 @@ pub fn detect() -> GitInfo {
         // Valeurs de démo si pas dans un repo git
         return GitInfo {
             is_repo: false,
-            repo: "goose-tui".into(),
-            branch: "feat/goose-tui".into(),
+            repo: "geezer".into(),
+            branch: "feat/geezer".into(),
             dirty: true,
             changed: 4,
             added: 142,

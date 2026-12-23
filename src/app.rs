@@ -4,6 +4,12 @@
 //! le flux `AgentEvent` (oi_kit_agent::events::AgentEvent) du vrai agent.
 use std::collections::VecDeque;
 
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+
+use serde_json::Value;
+
+use crate::acp::{AcpCmd, AcpEvent};
 use crate::git::{self, GitInfo};
 use crate::theme::Theme;
 
@@ -116,6 +122,13 @@ pub fn demo_rate(t: i64) -> u64 {
     v.clamp(6.0, 72.0) as u64
 }
 
+pub struct PendingPermission {
+    pub id: Value,
+    pub title: String,
+    /// (optionId, name, kind)
+    pub options: Vec<(String, String, String)>,
+}
+
 pub struct App {
     pub theme: Theme,
     pub style: DotStyle,
@@ -138,10 +151,10 @@ pub struct App {
     pub tok_hist: Vec<u64>,
     pub tok_now: u64,
 
-    pub session: &'static str,
-    pub provider: &'static str,
-    pub model: &'static str,
-    pub cwd: &'static str,
+    pub session: String,
+    pub provider: String,
+    pub model: String,
+    pub cwd: String,
     pub context_used: u64,
     pub context_limit: u64,
     pub tokens_in: u64,
@@ -158,8 +171,18 @@ pub struct App {
     pub thinking_enabled: bool,
     pub turns: u64,
     pub cache_hit: u8,
-    pub mode: &'static str,
+    pub mode: String,
     pub git: GitInfo,
+
+    // Mode "réel" : backend ACP (goose acp)
+    pub real: bool,
+    pub prompt_in_flight: bool,
+    pub acp_tx: Option<Sender<AcpCmd>>,
+    pub pending_permission: Option<PendingPermission>,
+    pub tool_index: HashMap<String, usize>,
+    pub recent: Vec<(u64, u64)>,
+    pub commands: Vec<(String, String)>,
+    pub session_title: String,
 }
 
 impl App {
@@ -183,15 +206,15 @@ impl App {
             activity: Vec::new(),
             tok_hist: (0..40).map(|i| demo_rate(-(40 - i))).collect(),
             tok_now: 40,
-            session: "a3f9c2",
-            provider: "ollama_cloud",
-            model: "deepseek-v4.1-flash",
-            cwd: "~/Projects/goose-tui",
-            context_used: 12_430,
-            context_limit: 32_768,
-            tokens_in: 4_812,
-            tokens_out: 1_204,
-            cost_usd: 0.0031,
+            session: if demo { "a3f9c2".into() } else { "…".into() },
+            provider: if demo { "ollama_cloud".into() } else { "…".into() },
+            model: if demo { "deepseek-v4.1-flash".into() } else { "…".into() },
+            cwd: "~/Projects/geezer".into(),
+            context_used: if demo { 12_430 } else { 0 },
+            context_limit: if demo { 32_768 } else { 1_048_576 },
+            tokens_in: if demo { 4_812 } else { 0 },
+            tokens_out: if demo { 1_204 } else { 0 },
+            cost_usd: if demo { 0.0031 } else { 0.0 },
             extensions: vec![
                 Extension { name: "developer", enabled: true },
                 Extension { name: "analyze", enabled: true },
@@ -207,8 +230,8 @@ impl App {
             todos: vec![
                 Todo { text: "Layout ratatui", done: true },
                 Todo { text: "Sidebar + header animé", done: true },
-                Todo { text: "Brancher AgentEvent", done: false },
-                Todo { text: "Thèmes TOML SuperSeedr", done: false },
+                Todo { text: "Brancher goose via ACP", done: true },
+                Todo { text: "Installer le binaire ~/.local/bin", done: true },
             ],
             started_tick: 0,
             effort: 4,
@@ -217,13 +240,28 @@ impl App {
             thinking_enabled: true,
             turns: 0,
             cache_hit: 42,
-            mode: "smart_approve",
+            mode: if demo { "smart_approve".into() } else { "…".into() },
             git: git::detect(),
+            real: !demo,
+            prompt_in_flight: false,
+            acp_tx: None,
+            pending_permission: None,
+            tool_index: HashMap::new(),
+            recent: Vec::new(),
+            commands: Vec::new(),
+            session_title: String::new(),
         };
-        app.seed_transcript();
-        app.seed_activity();
         if demo {
+            app.seed_transcript();
+            app.seed_activity();
             app.start_reply(DEMO_PROMPTS[0]);
+        } else {
+            app.activity.push(Activity {
+                tick: 0,
+                glyph: "◆",
+                accent: Accent::Aqua,
+                text: "connexion à `goose acp`…".into(),
+            });
         }
         app
     }
@@ -295,15 +333,19 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.stream_idx.is_some() || self.tool_idx.is_some()
+        self.stream_idx.is_some() || self.tool_idx.is_some() || self.prompt_in_flight
     }
 
-    /// Phase courante de l'agent : "tool" | "stream" | "idle".
+    /// Phase courante de l'agent : "perm" | "tool" | "stream" | "thinking" | "idle".
     pub fn phase(&self) -> &'static str {
-        if self.tool_idx.is_some() {
+        if self.pending_permission.is_some() {
+            "perm"
+        } else if self.tool_idx.is_some() {
             "tool"
         } else if self.stream_idx.is_some() {
             "stream"
+        } else if self.prompt_in_flight {
+            "thinking"
         } else {
             "idle"
         }
@@ -367,11 +409,263 @@ impl App {
         self.scroll_back = 0;
     }
 
+    // ------------------------------------------------------------------
+    // Mode réel : ACP (goose acp)
+    // ------------------------------------------------------------------
+
+    fn note_tokens(&mut self, chunk: &str) {
+        let est = ((chunk.len() as f64) / 4.0).ceil().max(1.0) as u64;
+        self.recent.push((self.tick, est));
+    }
+
+    pub fn begin_prompt(&mut self, text: String) {
+        if self.busy_sending() {
+            return;
+        }
+        self.turns += 1;
+        self.thinking_tokens = 0;
+        self.prompt_in_flight = true;
+        self.msgs.push(Msg {
+            role: Role::User,
+            text: text.clone(),
+            tool: None,
+            streaming: false,
+        });
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "✉",
+            accent: Accent::Orange,
+            text: format!("user: {}", truncate(&text, 48)),
+        });
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::Prompt(text));
+        }
+        self.follow = true;
+        self.scroll_back = 0;
+    }
+
+    fn busy_sending(&self) -> bool {
+        self.prompt_in_flight
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::Cancel);
+        }
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "■",
+            accent: Accent::Red,
+            text: "annulation demandée".into(),
+        });
+    }
+
+    /// Répond à une demande de permission (touche y / a / n).
+    pub fn answer_permission(&mut self, key: char) {
+        let Some(p) = self.pending_permission.take() else {
+            return;
+        };
+        let pick = p
+            .options
+            .iter()
+            .find(|(id, name, kind)| {
+                let hay = format!("{id} {name} {kind}").to_lowercase();
+                match key {
+                    'y' => hay.contains("allow_once") || (hay.contains("allow") && !hay.contains("always")),
+                    'a' => hay.contains("always"),
+                    _ => hay.contains("reject") || hay.contains("deny"),
+                }
+            })
+            .or_else(|| p.options.first())
+            .cloned();
+        if let Some((option_id, name, _)) = pick {
+            if let Some(tx) = &self.acp_tx {
+                let _ = tx.send(AcpCmd::Permission {
+                    id: p.id,
+                    option_id,
+                });
+            }
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "✋",
+                accent: Accent::Yellow,
+                text: format!("permission → {}", truncate(&name, 40)),
+            });
+        }
+    }
+
+    pub fn handle_acp(&mut self, ev: AcpEvent) {
+        match ev {
+            AcpEvent::Ready(info) => {
+                self.session = info.session_id;
+                self.model = info.model;
+                self.provider = info.provider;
+                self.mode = info.mode;
+                let txt = format!("connecté à goose · {} · {}", self.provider, self.model);
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "◆",
+                    accent: Accent::Aqua,
+                    text: txt,
+                });
+            }
+            AcpEvent::Title(t) => {
+                self.session_title = t;
+            }
+            AcpEvent::Commands(cmds) => {
+                self.commands = cmds;
+            }
+            AcpEvent::Thought(t) => {
+                self.note_tokens(&t);
+                self.thinking_tokens += ((t.len() as f64) / 4.0).ceil().max(1.0) as u64;
+            }
+            AcpEvent::Text(t) => {
+                self.note_tokens(&t);
+                match self.stream_idx {
+                    Some(idx) => self.msgs[idx].text.push_str(&t),
+                    None => {
+                        self.msgs.push(Msg {
+                            role: Role::Assistant,
+                            text: t,
+                            tool: None,
+                            streaming: true,
+                        });
+                        self.stream_idx = Some(self.msgs.len() - 1);
+                    }
+                }
+            }
+            AcpEvent::ToolCall { id, title, ext, tool } => {
+                if let Some(idx) = self.stream_idx.take() {
+                    self.msgs[idx].streaming = false;
+                }
+                self.msgs.push(Msg {
+                    role: Role::Tool,
+                    text: String::new(),
+                    tool: Some(ToolInfo {
+                        ext,
+                        name: tool,
+                        args: title.clone(),
+                        output: Vec::new(),
+                        status: ToolStatus::Running,
+                        started_tick: self.tick,
+                        eta_ticks: 0,
+                        duration_ms: 0,
+                    }),
+                    streaming: false,
+                });
+                let idx = self.msgs.len() - 1;
+                self.tool_index.insert(id, idx);
+                self.tool_idx = Some(idx);
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "→",
+                    accent: Accent::Yellow,
+                    text: format!("tool {}", truncate(&title, 44)),
+                });
+            }
+            AcpEvent::ToolUpdate { id, status, output, live } => {
+                if let Some(&idx) = self.tool_index.get(&id) {
+                    if let Some(t) = self.msgs[idx].tool.as_mut() {
+                        for line in live {
+                            t.output.push(line);
+                        }
+                        match status.as_str() {
+                            "completed" => {
+                                if !output.is_empty() {
+                                    t.output = output;
+                                }
+                                if t.output.len() > 4 {
+                                    let start = t.output.len() - 4;
+                                    t.output = t.output[start..].to_vec();
+                                }
+                                t.status = ToolStatus::Done;
+                                t.duration_ms = (self.tick.saturating_sub(t.started_tick)) * 33;
+                                self.tool_idx = None;
+                            }
+                            "failed" | "error" => {
+                                if !output.is_empty() {
+                                    t.output = output;
+                                }
+                                t.status = ToolStatus::Error;
+                                self.tool_idx = None;
+                            }
+                            _ => {
+                                if t.output.len() > 4 {
+                                    let start = t.output.len() - 4;
+                                    t.output = t.output[start..].to_vec();
+                                }
+                            }
+                        }
+                    }
+                    if status == "completed" || status == "failed" || status == "error" {
+                        let ok = status == "completed";
+                        self.activity.push(Activity {
+                            tick: self.tick,
+                            glyph: if ok { "✓" } else { "✗" },
+                            accent: if ok { Accent::Green } else { Accent::Red },
+                            text: if ok { "tool terminé".into() } else { "tool en échec".into() },
+                        });
+                    }
+                }
+            }
+            AcpEvent::Usage { used, size, cost } => {
+                self.context_used = used;
+                if size > 0 {
+                    self.context_limit = size;
+                }
+                if let Some(c) = cost {
+                    self.cost_usd = c;
+                }
+            }
+            AcpEvent::PromptDone { stop_reason, input, output } => {
+                self.prompt_in_flight = false;
+                if let Some(idx) = self.stream_idx.take() {
+                    self.msgs[idx].streaming = false;
+                }
+                self.tokens_in += input;
+                self.tokens_out += output;
+                let txt = if stop_reason == "cancelled" {
+                    "tour annulé".to_string()
+                } else {
+                    format!("fin du tour · {output} tok out")
+                };
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "✦",
+                    accent: Accent::Purple,
+                    text: txt,
+                });
+            }
+            AcpEvent::Permission { id, title, options } => {
+                self.pending_permission = Some(PendingPermission {
+                    id,
+                    title,
+                    options,
+                });
+            }
+            AcpEvent::Error(e) => {
+                self.prompt_in_flight = false;
+                self.msgs.push(Msg {
+                    role: Role::System,
+                    text: format!("⚠ {e}"),
+                    tool: None,
+                    streaming: false,
+                });
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "✗",
+                    accent: Accent::Red,
+                    text: truncate(&e, 44),
+                });
+            }
+        }
+    }
+
     pub fn advance(&mut self) {
         self.tick += 1;
 
-        // Streaming mot par mot (1 mot tous les 2 ticks).
-        if self.tick % 2 == 0 {
+        // Streaming mot par mot (1 mot tous les 2 ticks) — uniquement en démo.
+        if self.demo && self.tick % 2 == 0 {
             if let Some(idx) = self.stream_idx {
                 if let Some(chunk) = self.stream_queue.pop_front() {
                     let m = &mut self.msgs[idx];
@@ -394,7 +688,8 @@ impl App {
             }
         }
 
-        // Fin du tool simulé.
+        // Fin du tool simulé (démo uniquement : les tools réels ont eta_ticks == 0).
+        if self.demo {
         if let Some(idx) = self.tool_idx {
             let done = {
                 let t = self.msgs[idx].tool.as_ref().unwrap();
@@ -417,9 +712,15 @@ impl App {
                 self.tool_idx = None;
             }
         }
+        }
 
         // Débit instantané + historique.
-        self.tok_now = if self.is_busy() { demo_rate(self.tick as i64) } else { 0 };
+        if self.demo {
+            self.tok_now = if self.is_busy() { demo_rate(self.tick as i64) } else { 0 };
+        } else {
+            self.recent.retain(|(t, _)| *t + 30 > self.tick);
+            self.tok_now = self.recent.iter().map(|(_, n)| *n).sum::<u64>() * 2;
+        }
         if self.tick % 4 == 0 {
             self.tok_hist.push(self.tok_now);
             if self.tok_hist.len() > 48 {

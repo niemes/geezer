@@ -2,8 +2,10 @@
 //! geezer — custom goose TUI : UI hybride Claude Code × SuperSeedr (ANSI, suit le thème du terminal).
 //!
 //! Modes :
-//!   geezer                                 -> TUI live (30 fps, interactif)
+//!   geezer                                 -> TUI live branché sur le vrai goose (`goose acp`)
+//!   geezer --demo                          -> TUI live en mode démo (transcript simulé)
 //!   geezer --snapshot out.svg --tick 90    -> rendu headless (TestBackend) -> SVG
+mod acp;
 mod app;
 mod git;
 mod palette;
@@ -34,6 +36,7 @@ fn main() -> io::Result<()> {
     let mut rows: u16 = 42;
     let mut style = DotStyle::Mix;
     let mut palette_name: Option<String> = None;
+    let mut demo = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -61,13 +64,17 @@ fn main() -> io::Result<()> {
                     .and_then(|v| DotStyle::parse(v))
                     .unwrap_or(DotStyle::Mix);
             }
+            "--demo" => {
+                demo = true;
+            }
             "--palette" => {
                 i += 1;
                 palette_name = args.get(i).cloned();
             }
             "--help" | "-h" => {
                 println!("geezer 0.1 — custom goose TUI (Claude Code × SuperSeedr)");
-                println!("  geezer                                   TUI live");
+                println!("  geezer                                   TUI live (vrai goose via ACP)");
+                println!("  geezer --demo                            TUI live en mode démo");
                 println!("  geezer --snapshot out.svg [--tick N]     rendu headless en SVG");
                 println!("  options: --cols 140 --rows 42");
                 println!("           --style mix|blocks|braille|stipple|density");
@@ -84,7 +91,7 @@ fn main() -> io::Result<()> {
     if let Some(path) = snapshot_path {
         return run_snapshot(&path, tick, cols, rows, style, palette_name);
     }
-    run_live(style)
+    run_live(style, demo)
 }
 
 fn run_snapshot(
@@ -113,9 +120,21 @@ fn run_snapshot(
     Ok(())
 }
 
-fn run_live(style: DotStyle) -> io::Result<()> {
+fn run_live(style: DotStyle, demo: bool) -> io::Result<()> {
     let th = Theme::terminal();
-    let mut app = App::new(th, true, true, style);
+    let mut app = App::new(th, demo, true, style);
+
+    let rx = if demo {
+        None
+    } else {
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".into());
+        app.cwd = cwd.clone();
+        let (tx, rx) = acp::start(&cwd);
+        app.acp_tx = Some(tx);
+        Some(rx)
+    };
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -123,7 +142,7 @@ fn run_live(style: DotStyle) -> io::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = event_loop(&mut terminal, &mut app);
+    let res = event_loop(&mut terminal, &mut app, rx.as_ref());
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -131,8 +150,19 @@ fn run_live(style: DotStyle) -> io::Result<()> {
     res
 }
 
-fn event_loop<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
+fn event_loop<B: Backend<Error = io::Error>>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    rx: Option<&std::sync::mpsc::Receiver<acp::AcpEvent>>,
+) -> io::Result<()> {
     loop {
+        // événements du backend ACP
+        if let Some(rx) = rx {
+            while let Ok(ev) = rx.try_recv() {
+                app.handle_acp(ev);
+            }
+        }
+
         terminal.draw(|f| ui::draw(f, app))?;
         app.advance();
 
@@ -141,19 +171,46 @@ fn event_loop<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &m
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                // réponse à une demande de permission
+                if app.pending_permission.is_some() {
+                    match key.code {
+                        KeyCode::Char(c @ ('y' | 'a' | 'n')) => {
+                            app.answer_permission(c);
+                            continue;
+                        }
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.answer_permission('n');
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 match key.code {
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                    KeyCode::Esc => {
-                        if app.input.is_empty() {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if !app.demo && app.is_busy() {
+                            app.cancel_prompt();
+                        } else {
                             break;
                         }
-                        app.input.clear();
+                    }
+                    KeyCode::Esc => {
+                        if !app.input.is_empty() {
+                            app.input.clear();
+                        } else if !app.demo && app.is_busy() {
+                            app.cancel_prompt();
+                        } else {
+                            break;
+                        }
                     }
                     KeyCode::Enter => {
                         let text = app.input.trim().to_string();
                         if !text.is_empty() {
                             app.input.clear();
-                            app.start_reply(&text);
+                            if app.real {
+                                app.begin_prompt(text);
+                            } else {
+                                app.start_reply(&text);
+                            }
                         }
                     }
                     KeyCode::Backspace => {

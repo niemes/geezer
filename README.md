@@ -1,10 +1,15 @@
 # geezer — custom goose TUI « Claude Code × SuperSeedr »
 
-Proof of concept d'une UI terminal pour goose : le côté épuré et inline de Claude Code
+UI terminal custom pour **goose** : le côté épuré et inline de Claude Code
 (transcript qui défile, input en bas) + le côté spectaculaire de SuperSeedr
-(panneaux bordés, gauges, sparklines, thème gruvbox, animations).
+(panneaux bordés, gauges, sparklines, hélice d'ADN, animations).
 
-100 % ratatui 0.30 + crossterm 0.29 (mêmes versions que SuperSeedr), un seul binaire Rust.
+C'est un **vrai client goose** : `geezer` lance `goose acp` (Agent Client Protocol,
+JSON-RPC sur stdio) en sous-processus, avec **ta config goose existante** (provider,
+modèle, extensions, `~/.config/goose/config.yaml`). Tu discutes donc avec le même
+agent que dans `goose`, juste avec cette interface.
+
+100 % ratatui 0.30 + crossterm 0.29, un seul binaire Rust (~2 Mo).
 
 ## Fonctionnalités (POC)
 
@@ -14,20 +19,41 @@ Proof of concept d'une UI terminal pour goose : le côté épuré et inline de C
 
 ![preview](preview.png)
 
-## Lancer
+## Installer
 
 ```bash
+# build + lien dans ~/.local/bin (déjà dans le PATH)
 cd ~/Projects/geezer
-cargo run --release                 # TUI live (30 fps, interactif)
-./target/release/geezer --help
+cargo build --release
+ln -sf ~/Projects/geezer/target/release/geezer ~/.local/bin/geezer
+```
+
+Ensuite, n'importe où : `geezer` → ça ouvre la TUI et tu tapes ton message,
+goose répond pour de vrai (texte en streaming, thinking, appels d'outils, permissions).
+
+Prérequis : `goose` dans le PATH (`~/.local/bin/goose`) et une config goose valide
+(`~/.config/goose/config.yaml`). Le cwd de geezer est le dossier d'où tu le lances :
+`cd ~/Projects/mon-projet && geezer` → goose travaille dans ce dossier (la sidebar
+affiche la branche git, les modifs, le dernier commit… en vrai).
+
+```bash
+geezer                              # TUI live, branchée sur `goose acp` (réel)
+geezer --demo                       # TUI live en mode démo (transcript simulé, sans goose)
+cargo run --release                 # idem geezer (depuis le repo)
+geezer --help
 ```
 
 Option visuelle : `--style mix|blocks|braille|stipple|density` — défaut **mix** :
 sparklines/charts en **braille** (petits points) + gauges et barres de chargement
 (tools dans le chat, contexte, effort) en **densité** (points pleins).
 
-Raccourcis : taper un message + `Entrée` (réponse simulée), `PgUp`/`PgDn` pour scroller
-(ça décroche le « suivi », `End` pour recoller en bas), `Ctrl+C` pour quitter.
+Raccourcis :
+- `Entrée` : envoyer le message ; taper `/` ouvre la popup des commandes goose
+  (`/compact`, `/mode`, `/status`… fournies par `available_commands_update`)
+- demande de permission d'un outil : `y` autoriser une fois · `a` toujours · `n` refuser
+- `Ctrl+C` : annule le tour en cours (`session/cancel`) ; quand rien ne tourne, quitte
+- `Esc` : efface l'input, ou annule le tour en cours, ou quitte si tout est vide
+- `PgUp`/`PgDn` : scroller (ça décroche le « suivi »), `End` pour recoller en bas
 
 ## Captures headless (sans terminal)
 
@@ -95,27 +121,26 @@ L'export SVG résout les couleurs ANSI avec le `colors.toml` du thème Omarchy :
 
 `out/compare-themes.png` : le même écran en rose-pine (clair), gruvbox, nord et kanagawa.
 
-## Du POC au vrai fork goose
+## Comment ça parle à goose (ACP)
 
-Ce crate est volontairement **isolé du fork** : la seule pièce simulée est `src/app.rs`
-(`App::advance()` / `start_reply()` fabriquent les événements). Dans le fork
-`aaif-goose/goose` :
+`src/acp.rs` lance `goose acp` et pilote la session :
 
-1. nouveau crate `crates/geezer` (ce code) dans le workspace — `goose-cli` reste intact,
-   `goose update` n'écrase rien ;
-2. ajouter `ratatui = "0.30"` dans `Cargo.toml` (crossterm 0.29 est déjà là, même backend) ;
-3. remplacer `app.rs` par un adaptateur qui consomme le flux `AgentEvent`
-   (`crates/oi-kit-agent/src/events.rs` : `Message`, `Usage`, `MessageUsage`,
-   `McpNotification`, `HistoryReplaced`) et la session goose :
-   - `Message` → `Role::User` / `Role::Assistant` (streaming = delta en cours)
-   - `Usage` / `MessageUsage` → `tok_hist`, `tok_now`, tokens, coût, gauge contexte
-   - tool calls → `ToolInfo` (status Running/Done/Error, sortie, durée)
-   - confirmations de tools / élicitation → boîte y/n/a au-dessus de l'input
-4. réutiliser le builder de session de `goose-cli` (`session/builder.rs`) pour
-   provider, modèle, extensions, reprise de session (`--resume`).
+- `initialize` → `session/new { cwd, mcpServers: [] }` → `session/prompt`
+- serveur → client : `session/update` avec
+  `agent_message_chunk` (texte streamé), `agent_thought_chunk` (thinking),
+  `tool_call` / `tool_call_update` (boîtes d'outils, sortie, statut),
+  `usage_update` (contexte `used/size`, coût), `session_info_update` (titre),
+  `available_commands_update` (commandes slash)
+- `session/request_permission` → boîte de confirmation au-dessus de l'input
+  (réponse `selected` avec l'`optionId` correspondant)
 
-Le rendu (`src/ui.rs`), le thème (`src/theme.rs`) et l'export (`src/snapshot.rs`)
-sont indépendants du backend : rien à changer côté visuel une fois branché.
+`src/app.rs` n'est qu'un adaptateur : les événements ACP (`AcpEvent`) mettent à jour
+le même état que le mode démo. Le rendu (`src/ui.rs`), le thème (`src/theme.rs`) et
+l'export (`src/snapshot.rs`) sont indépendants du backend.
+
+Limites connues du POC : pas encore de reprise de session (`--resume`), titres de
+session non affichés dans la sidebar, effort/thinking affichés de façon statique,
+et le backend ACP ne gère qu'une session à la fois.
 
 ## Licence
 

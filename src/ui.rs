@@ -151,29 +151,57 @@ fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
             out.push(line);
             continue;
         }
-        let mut cur_spans: Vec<Span<'static>> = Vec::new();
-        let mut cur_w = 0usize;
+        // aplatit la ligne en (char, style) puis retourne à la ligne sur les espaces
+        let mut cells: Vec<(char, Style)> = Vec::new();
         for span in line.spans {
-            let style = span.style;
-            let mut buf = String::new();
             for ch in span.content.chars() {
-                let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
-                if cur_w + cw > width && cur_w > 0 {
-                    if !buf.is_empty() {
-                        cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
-                    }
-                    out.push(Line::from(std::mem::take(&mut cur_spans)));
-                    cur_w = 0;
-                }
-                buf.push(ch);
-                cur_w += cw;
-            }
-            if !buf.is_empty() {
-                cur_spans.push(Span::styled(buf, style));
+                cells.push((ch, span.style));
             }
         }
-        if !cur_spans.is_empty() {
-            out.push(Line::from(cur_spans));
+        let mut pos = 0usize;
+        while pos < cells.len() {
+            let mut w = 0usize;
+            let mut idx = pos;
+            let mut last_space: Option<usize> = None;
+            while idx < cells.len() {
+                let cw = UnicodeWidthChar::width(cells[idx].0).unwrap_or(1).max(1);
+                if w + cw > width && w > 0 {
+                    break;
+                }
+                if cells[idx].0 == ' ' {
+                    last_space = Some(idx);
+                }
+                w += cw;
+                idx += 1;
+            }
+            let mut brk = idx;
+            if idx < cells.len() {
+                if let Some(sp) = last_space {
+                    if sp > pos {
+                        brk = sp;
+                    }
+                }
+            }
+            // construit les spans [pos..brk] en regroupant par style
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut buf = String::new();
+            let mut cur_style: Option<Style> = None;
+            for &(ch, st) in &cells[pos..brk] {
+                if cur_style != Some(st) && !buf.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut buf), cur_style.unwrap()));
+                }
+                cur_style = Some(st);
+                buf.push(ch);
+            }
+            if !buf.is_empty() {
+                spans.push(Span::styled(buf, cur_style.unwrap()));
+            }
+            out.push(Line::from(spans));
+            pos = brk;
+            // saute les espaces en début de ligne suivante
+            while pos < cells.len() && cells[pos].0 == ' ' {
+                pos += 1;
+            }
         }
     }
     out
@@ -212,14 +240,19 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     let (border, status_txt) = match t.status {
         ToolStatus::Running => {
             let elapsed = app.tick.saturating_sub(t.started_tick);
-            let ratio = if t.eta_ticks > 0 {
-                (elapsed as f32 / t.eta_ticks as f32).min(0.995)
+            let txt = if t.eta_ticks > 0 {
+                format!(
+                    "{} {} · {:.0}%",
+                    spinner(app.tick),
+                    fmt_secs(elapsed),
+                    (elapsed as f32 / t.eta_ticks as f32).min(0.995) * 100.0
+                )
             } else {
-                1.0
+                format!("{} {} · en cours", spinner(app.tick), fmt_secs(elapsed))
             };
             (
                 theme::cycle(&[th.yellow, th.orange], app.tick, 14.0),
-                format!("{} {} · {:.0}%", spinner(app.tick), fmt_secs(elapsed), ratio * 100.0),
+                txt,
             )
         }
         ToolStatus::Done => (th.green, format!("✓ {:.1}s", t.duration_ms as f32 / 1000.0)),
@@ -257,16 +290,23 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
             th,
         ));
     }
-    // barre de progression si en cours
+    // barre de progression si en cours (démo avec durée connue ; en réel : animation indéterminée)
     if t.status == ToolStatus::Running {
         let elapsed = app.tick.saturating_sub(t.started_tick);
-        let ratio = if t.eta_ticks > 0 {
-            (elapsed as f32 / t.eta_ticks as f32).min(0.995)
+        let real = t.eta_ticks == 0;
+        let ratio = if real {
+            // remplissage animé (pulse) pour un outil réel sans ETA
+            0.5 + 0.42 * ((elapsed as f32 / 9.0).sin())
         } else {
-            1.0
+            (elapsed as f32 / t.eta_ticks as f32).min(0.995)
         };
-        let label = format!("{} compiling · {}", spinner(app.tick), fmt_secs(elapsed));
-        let pct = format!(" {:.0}%", ratio * 100.0);
+        let label = format!(
+            "{} {} · {}",
+            spinner(app.tick),
+            if real { "exécution" } else { "compiling" },
+            fmt_secs(elapsed)
+        );
+        let pct = if real { " … ".to_string() } else { format!(" {:.0}%", ratio * 100.0) };
         let fixed = UnicodeWidthStr::width(label.as_str())
             + UnicodeWidthStr::width(pct.as_str())
             + 1;
@@ -348,6 +388,16 @@ fn short_ext(name: &str) -> &str {
         "extensionmanager" => "ext.mgr",
         "code_execution" => "code.exec",
         other => other,
+    }
+}
+
+fn fmt_ctx(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f32 / 1_000_000.0)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f32 / 1000.0)
+    } else {
+        n.to_string()
     }
 }
 
@@ -506,7 +556,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     put(
         frame,
         vec![Line::from(vec![
-            Span::styled(format!("  #{}", app.session), dim(th.subtext0)),
+            Span::styled(format!("  #{}", fit(&app.session, 14)), dim(th.subtext0)),
             Span::styled(
                 format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
                 dim(th.subtext1),
@@ -558,11 +608,11 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         vec![
             Line::from(sec_spans(th, "MODÈLE")),
             Line::from(Span::styled(
-                format!("  {}", fit(app.model, w.saturating_sub(2))),
+                format!("  {}", fit(&app.model, w.saturating_sub(2))),
                 bold(th.yellow),
             )),
             Line::from(vec![
-                Span::styled(format!("  {}", fit(app.provider, 14)), dim(th.subtext0)),
+                Span::styled(format!("  {}", fit(&app.provider, 14)), dim(th.subtext0)),
                 Span::styled(format!(" · {think}"), dim(th.subtext0)),
             ]),
             Line::from(eff),
@@ -583,7 +633,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let mut ctx_label = sec_spans(th, "CONTEXTE ");
     ctx_label.push(Span::styled(
-        format!("{:.1}k/{:.1}k", app.context_used as f32 / 1000.0, app.context_limit as f32 / 1000.0),
+        format!("{}/{}", fmt_ctx(app.context_used), fmt_ctx(app.context_limit)),
         bold(th.text),
     ));
     ctx_label.push(Span::styled(format!(" · {:.0}%", ratio * 100.0), dim(th.subtext1)));
@@ -828,8 +878,8 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
 
     // ligne modèle
     let model_line = Line::from(vec![
-        Span::styled(fit(app.model, 19), bold(th.yellow)),
-        Span::styled(format!(" · {}", fit(app.provider, 12)), dim(th.subtext0)),
+        Span::styled(fit(&app.model, 19), bold(th.yellow)),
+        Span::styled(format!(" · {}", fit(&app.provider, 12)), dim(th.subtext0)),
     ]);
     frame.render_widget(
         Paragraph::new(model_line),
@@ -843,8 +893,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         th.subtext0
     };
     let status_word = match app.phase() {
+        "perm" => "permission",
         "tool" => "outil",
-        "stream" => "réflexion",
+        "stream" => "génération",
+        "thinking" => "réflexion",
         _ => "prêt",
     };
     let status_line = Line::from(vec![
@@ -953,6 +1005,13 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         th.border
     };
+    let hint = if app.pending_permission.is_some() {
+        " y autoriser · a toujours · n refuser "
+    } else if app.is_busy() {
+        " Entrée file d'attente · PgUp/PgDn défiler · Ctrl+C annuler "
+    } else {
+        " Entrée envoyer · / commandes · PgUp/PgDn défiler · Ctrl+C quitter "
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
@@ -961,10 +1020,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
             Span::styled("MESSAGE", bold(th.text)),
         ]))
         .title_bottom(
-            Line::from(Span::styled(
-                " Entrée envoyer · PgUp/PgDn défiler · Ctrl+C quitter ",
-                dim(th.overlay0),
-            ))
+            Line::from(Span::styled(hint, dim(th.overlay0)))
             .right_aligned(),
         );
     let inner = block.inner(area);
@@ -973,7 +1029,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let mut spans: Vec<Span<'static>> = vec![Span::styled("❯ ", bold(th.orange))];
     if app.input.is_empty() {
         spans.push(Span::styled(
-            "Écris un message à goose…",
+            if app.real { "Écris un message à goose… (goose acp)" } else { "Écris un message à goose…" },
             Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
         ));
     } else {
@@ -995,10 +1051,32 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     }
 }
 
+fn slash_list(app: &App) -> Vec<(String, String)> {
+    if app.commands.is_empty() {
+        SLASH_SUGGESTIONS
+            .iter()
+            .map(|(c, d)| (c.to_string(), d.to_string()))
+            .collect()
+    } else {
+        app.commands
+            .iter()
+            .map(|(name, desc)| {
+                let cmd = if name.starts_with('/') {
+                    name.clone()
+                } else {
+                    format!("/{name}")
+                };
+                (cmd, desc.clone())
+            })
+            .collect()
+    }
+}
+
 fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
     let th = &app.theme;
     let typed = app.input.trim_start();
-    let matches: Vec<&(&str, &str)> = SLASH_SUGGESTIONS
+    let all = slash_list(app);
+    let matches: Vec<&(String, String)> = all
         .iter()
         .filter(|(cmd, _)| cmd.starts_with(typed) || typed == "/")
         .collect();
@@ -1007,7 +1085,7 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
     }
     let n = matches.len().min(5);
     let height = (n + 2) as u16;
-    let width = 46u16.min(frame.area().width);
+    let width = 54u16.min(frame.area().width);
     let x = input_area.x + 2;
     let y = input_area.y.saturating_sub(height);
     let popup = Rect { x, y: y.max(frame.area().y), width, height };
@@ -1034,10 +1112,64 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
         };
         lines.push(Line::from(vec![
             Span::styled(if highlight { " ▸ " } else { "   " }.to_string(), style),
-            Span::styled(format!("{:<10}", cmd), style),
-            Span::styled(format!(" {}", desc), if highlight { style } else { dim(th.subtext0) }),
+            Span::styled(format!("{:<12}", cmd), style),
+            Span::styled(format!(" {}", truncate(desc, (inner.width as usize).saturating_sub(18))), if highlight { style } else { dim(th.subtext0) }),
         ]));
     }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_permission_box(frame: &mut Frame, input_area: Rect, app: &App) {
+    let Some(p) = &app.pending_permission else {
+        return;
+    };
+    let th = &app.theme;
+    let area_w = frame.area().width;
+    let width = 72u16.min(area_w.saturating_sub(4));
+    let height = 5u16;
+    let x = input_area.x + 2;
+    let y = input_area.y.saturating_sub(height);
+    let popup = Rect { x, y: y.max(frame.area().y), width, height };
+
+    frame.render_widget(Clear, popup);
+    let border_col = theme::cycle(&[th.yellow, th.orange], app.tick, 12.0);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(border_col))
+        .style(Style::default().bg(th.surface1))
+        .title(Line::from(vec![
+            Span::styled(" ✋ ", dim(th.yellow)),
+            Span::styled("PERMISSION DEMANDÉE", bold(th.text)),
+        ]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let title = truncate(&p.title, (inner.width as usize).saturating_sub(2));
+    let mut opts = String::new();
+    for (i, (_, name, kind)) in p.options.iter().enumerate() {
+        if i > 0 {
+            opts.push_str("  ");
+        }
+        let hay = kind.to_lowercase();
+        let key = if hay.contains("always") {
+            "a"
+        } else if hay.contains("allow") {
+            "y"
+        } else {
+            "n"
+        };
+        opts.push_str(&format!("[{key}] {name}"));
+    }
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(format!("❯ {title}"), bold(th.text)),
+        ]),
+        Line::from(Span::styled(
+            format!(" {}", truncate(&opts, (inner.width as usize).saturating_sub(2))),
+            dim(th.subtext0),
+        )),
+    ];
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -1046,7 +1178,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let left = " ◈ geezer 0.1 — custom goose TUI · Claude Code × SuperSeedr";
     let right = format!(
         "session #{} · {} · {} ",
-        app.session, app.provider, app.model
+        fit(&app.session, 14), app.provider, app.model
     );
     let total = area.width as usize;
     let lw = UnicodeWidthStr::width(left);
@@ -1101,7 +1233,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_throughput(frame, right[2], app);
 
     let cursor = draw_input(frame, input_area, app);
-    if app.input.starts_with('/') {
+    if app.pending_permission.is_some() {
+        draw_permission_box(frame, input_area, app);
+    } else if app.input.starts_with('/') {
         draw_slash_popup(frame, input_area, app);
     }
     draw_footer(frame, footer, app);

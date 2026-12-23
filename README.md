@@ -6,6 +6,12 @@ Proof of concept d'une UI terminal pour goose : le côté épuré et inline de C
 
 100 % ratatui 0.30 + crossterm 0.29 (mêmes versions que SuperSeedr), un seul binaire Rust.
 
+## Fonctionnalités (POC)
+
+- hélice d'ADN animée en braille dans la sidebar (vitesse ∝ tok/s)
+- cartouche modèle : effort ▰▰▰▰▱, thinking tokens, provider
+- contexte (gauge + %), git réel (branche, dirty, ±fichiers, +/−, commit), mode d'approbation
+
 ## Lancer
 
 ```bash
@@ -13,6 +19,9 @@ cd ~/Projects/goose-tui
 cargo run --release                 # TUI live (30 fps, interactif)
 ./target/release/goose-tui --help
 ```
+
+Option visuelle : `--style blocks|braille|stipple|density` (rendu des charts/gauges :
+blocs pleins, courbes braille, barres en points, matrice de densité).
 
 Raccourcis : taper un message + `Entrée` (réponse simulée), `PgUp`/`PgDn` pour scroller
 (ça décroche le « suivi », `End` pour recoller en bas), `Ctrl+C` pour quitter.

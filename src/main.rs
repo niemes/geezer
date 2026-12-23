@@ -21,7 +21,7 @@ use crossterm::execute;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend, TestBackend};
 
-use app::App;
+use app::{App, DotStyle};
 use theme::Theme;
 
 fn main() -> io::Result<()> {
@@ -30,6 +30,7 @@ fn main() -> io::Result<()> {
     let mut tick: u64 = 90;
     let mut cols: u16 = 140;
     let mut rows: u16 = 42;
+    let mut style = DotStyle::Blocks;
 
     let mut i = 1;
     while i < args.len() {
@@ -50,11 +51,19 @@ fn main() -> io::Result<()> {
                 i += 1;
                 rows = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(42);
             }
+            "--style" => {
+                i += 1;
+                style = args
+                    .get(i)
+                    .and_then(|v| DotStyle::parse(v))
+                    .unwrap_or(DotStyle::Blocks);
+            }
             "--help" | "-h" => {
                 println!("goose-tui 0.1 — POC Claude Code × SuperSeedr");
                 println!("  goose-tui                                TUI live");
                 println!("  goose-tui --snapshot out.svg [--tick N]  rendu headless en SVG");
                 println!("  options: --cols 140 --rows 42");
+                println!("           --style blocks|braille|stipple|density (rendu des charts/gauges)");
                 return Ok(());
             }
             _ => {}
@@ -63,14 +72,14 @@ fn main() -> io::Result<()> {
     }
 
     if let Some(path) = snapshot_path {
-        return run_snapshot(&path, tick, cols, rows);
+        return run_snapshot(&path, tick, cols, rows, style);
     }
-    run_live()
+    run_live(style)
 }
 
-fn run_snapshot(path: &str, tick: u64, cols: u16, rows: u16) -> io::Result<()> {
+fn run_snapshot(path: &str, tick: u64, cols: u16, rows: u16, style: DotStyle) -> io::Result<()> {
     let th = Theme::gruvbox_dark();
-    let mut app = App::new(th, true, false);
+    let mut app = App::new(th, true, false, style);
     for _ in 0..tick {
         app.advance();
     }
@@ -83,9 +92,9 @@ fn run_snapshot(path: &str, tick: u64, cols: u16, rows: u16) -> io::Result<()> {
     Ok(())
 }
 
-fn run_live() -> io::Result<()> {
+fn run_live(style: DotStyle) -> io::Result<()> {
     let th = Theme::gruvbox_dark();
-    let mut app = App::new(th, true, true);
+    let mut app = App::new(th, true, true, style);
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();

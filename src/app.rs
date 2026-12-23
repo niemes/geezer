@@ -8,6 +8,26 @@ use crate::git::{self, GitInfo};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DotStyle {
+    Blocks,
+    Braille,
+    Stipple,
+    Density,
+}
+
+impl DotStyle {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "blocks" => Some(Self::Blocks),
+            "braille" => Some(Self::Braille),
+            "stipple" => Some(Self::Stipple),
+            "density" => Some(Self::Density),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     System,
     User,
@@ -95,6 +115,7 @@ pub fn demo_rate(t: i64) -> u64 {
 
 pub struct App {
     pub theme: Theme,
+    pub style: DotStyle,
     pub tick: u64,
     pub msgs: Vec<Msg>,
     pub input: String,
@@ -139,9 +160,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(theme: Theme, demo: bool, live: bool) -> Self {
+    pub fn new(theme: Theme, demo: bool, live: bool, style: DotStyle) -> Self {
         let mut app = Self {
             theme,
+            style,
             tick: 0,
             msgs: Vec::new(),
             input: String::new(),

@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Sparkline};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{Accent, App, Msg, Role, ToolInfo, ToolStatus, truncate};
+use crate::app::{Accent, App, DotStyle, Msg, Role, ToolInfo, ToolStatus, truncate};
 use crate::theme::{self, Theme};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -269,18 +269,12 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
         let pct = format!(" {:.0}%", ratio * 100.0);
         let fixed = UnicodeWidthStr::width(label.as_str())
             + UnicodeWidthStr::width(pct.as_str())
-            + 3; // " [" + "]"
+            + 1;
         let bar_w = cw.saturating_sub(fixed);
         if bar_w >= 6 {
-            let filled = (ratio * bar_w as f32) as usize;
-            let spans = vec![
-                Span::styled(label, dim(border)),
-                Span::styled(" [", dim(th.subtext0)),
-                Span::styled("█".repeat(filled), dim(th.aqua)),
-                Span::styled("░".repeat(bar_w.saturating_sub(filled)), dim(th.surface2)),
-                Span::styled("]", dim(th.subtext0)),
-                Span::styled(pct, dim(th.subtext1)),
-            ];
+            let mut spans = vec![Span::styled(label, dim(border)), Span::styled(" ", dim(th.subtext0))];
+            spans.extend(gauge_spans(ratio, bar_w, th, app.style, th.aqua));
+            spans.push(Span::styled(pct, dim(th.subtext1)));
             out.push(box_row(spans, border, w, th));
         }
     }
@@ -551,10 +545,12 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     )];
     for i in 0..5u8 {
         let on = i < app.effort;
-        eff.push(Span::styled(
-            if on { "▰" } else { "▱" },
-            dim(if on { th.green } else { th.surface2 }),
-        ));
+        let (ch, c) = if app.style == DotStyle::Blocks {
+            (if on { "▰" } else { "▱" }, if on { th.green } else { th.surface2 })
+        } else {
+            (if on { "●" } else { "○" }, if on { th.green } else { th.surface2 })
+        };
+        eff.push(Span::styled(ch, dim(c)));
     }
     eff.push(Span::styled(format!(" {}", app.effort_label), bold(th.yellow)));
     put(
@@ -578,7 +574,6 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     // --- CONTEXTE ---------------------------------------------------------
     let ratio = app.context_used as f32 / app.context_limit.max(1) as f32;
     let bar_w = w.saturating_sub(2).min(28);
-    let filled = ((ratio * bar_w as f32).round() as usize).min(bar_w);
     let bar_col = if ratio > 0.85 {
         th.red
     } else if ratio > 0.65 {
@@ -596,11 +591,11 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         frame,
         vec![
             Line::from(ctx_label),
-            Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled("█".repeat(filled), dim(bar_col)),
-                Span::styled("░".repeat(bar_w - filled), dim(th.surface2)),
-            ]),
+            {
+                let mut bar_spans: Vec<Span<'static>> = vec![Span::styled("  ", Style::default())];
+                bar_spans.extend(gauge_spans(ratio, bar_w, th, app.style, bar_col));
+                Line::from(bar_spans)
+            },
         ],
         &mut y,
     );
@@ -871,11 +866,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             width: inner.width.saturating_sub(2),
             height: inner.height.saturating_sub(6),
         };
-        let spark = Sparkline::default()
-            .data(app.tok_hist.iter().copied())
-            .max(80)
-            .style(Style::default().fg(th.green).bg(th.surface1));
-        frame.render_widget(spark, spark_area);
+        draw_spark(frame, spark_area, &app.tok_hist, 80, th, app.style, th.surface1);
     }
 }
 
@@ -931,11 +922,7 @@ fn draw_throughput(frame: &mut Frame, area: Rect, app: &App) {
         width: inner.width,
         height: inner.height.saturating_sub(1),
     };
-    let spark = Sparkline::default()
-        .data(hist.iter().copied())
-        .max(80)
-        .style(Style::default().fg(th.green).bg(th.bg));
-    frame.render_widget(spark, spark_area);
+    draw_spark(frame, spark_area, hist, 80, th, app.style, th.bg);
 
     let info = Line::from(vec![
         Span::styled(" pic ", dim(th.overlay0)),
@@ -1121,6 +1108,280 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Some((x, y)) = cursor {
         if !app.input.starts_with('/') {
             frame.set_cursor_position((x, y));
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Charts & gauges « en points » (styles braille / stipple / density)
+// ---------------------------------------------------------------------------
+
+const DOT_ORDER: [u8; 8] = [0x40, 0x80, 0x04, 0x20, 0x02, 0x10, 0x01, 0x08];
+
+fn value_color(th: &Theme, f: f32) -> Color {
+    th.scale_at(0.10 + 0.60 * f.clamp(0.0, 1.0))
+}
+
+fn resample_max(data: &[u64], n: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(n);
+    if data.is_empty() || n == 0 {
+        return out;
+    }
+    let len = data.len();
+    for i in 0..n {
+        if len >= n {
+            let a = i * len / n;
+            let b = (((i + 1) * len / n).max(a + 1)).min(len);
+            out.push(data[a..b].iter().copied().max().unwrap_or(0) as f32);
+        } else {
+            let idx = (i * len / n).min(len - 1);
+            out.push(data[idx] as f32);
+        }
+    }
+    out
+}
+
+fn grid_set(grid: &mut [u8], w: usize, dw: usize, dh: usize, dx: usize, dy: isize) {
+    if dx >= dw || dy < 0 || dy as usize >= dh {
+        return;
+    }
+    let (dx, dy) = (dx, dy as usize);
+    let bit = match (dx % 2, dy % 4) {
+        (0, 0) => 0x01,
+        (0, 1) => 0x02,
+        (0, 2) => 0x04,
+        (1, 0) => 0x08,
+        (1, 1) => 0x10,
+        (1, 2) => 0x20,
+        (0, 3) => 0x40,
+        (1, 3) => 0x80,
+        _ => 0,
+    };
+    grid[(dy / 4) * w + dx / 2] |= bit;
+}
+
+fn render_braille_rows(frame: &mut Frame, area: Rect, grid: &[u8], colors: &[Color]) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    for cy in 0..h {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut cur = String::new();
+        let mut cur_col: Option<Color> = None;
+        for cx in 0..w {
+            let b = grid[cy * w + cx];
+            let ch = if b == 0 {
+                ' '
+            } else {
+                char::from_u32(0x2800 + b as u32).unwrap_or(' ')
+            };
+            let col = colors.get(cx).copied().unwrap_or(Color::Reset);
+            if cur_col == Some(col) {
+                cur.push(ch);
+            } else {
+                if !cur.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut cur), dim(cur_col.unwrap_or(col))));
+                }
+                cur.push(ch);
+                cur_col = Some(col);
+            }
+        }
+        if !cur.is_empty() {
+            spans.push(Span::styled(cur, dim(cur_col.unwrap_or(Color::Reset))));
+        }
+        let r = Rect {
+            x: area.x,
+            y: area.y + cy as u16,
+            width: area.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(Line::from(spans)), r);
+    }
+}
+
+fn draw_spark(
+    frame: &mut Frame,
+    area: Rect,
+    data: &[u64],
+    max: u64,
+    th: &Theme,
+    style: DotStyle,
+    bg: Color,
+) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    if w == 0 || h == 0 || data.is_empty() {
+        return;
+    }
+    let maxv = max.max(1) as f32;
+    match style {
+        DotStyle::Blocks => {
+            let spark = Sparkline::default()
+                .data(data.iter().copied())
+                .max(max)
+                .style(Style::default().fg(th.green).bg(bg));
+            frame.render_widget(spark, area);
+        }
+        DotStyle::Braille => {
+            // Courbe en braille (2x4 points par cellule), interpolation linéaire.
+            let dw = w * 2;
+            let dh = h * 4;
+            let mut grid = vec![0u8; w * h];
+            let n = data.len();
+            let mut prev_y: Option<f32> = None;
+            for dx in 0..dw {
+                let x = if dw <= 1 {
+                    0.0
+                } else {
+                    dx as f32 * (n as f32 - 1.0) / (dw as f32 - 1.0)
+                };
+                let i = (x.floor() as usize).min(n - 1);
+                let f = x - i as f32;
+                let a = data[i] as f32;
+                let b = if i + 1 < n { data[i + 1] as f32 } else { a };
+                let v = a + (b - a) * f;
+                let norm = (v / maxv).clamp(0.0, 1.0);
+                let y = (dh as f32 - 1.0) * (1.0 - norm);
+                if let Some(py) = prev_y {
+                    let (lo, hi) = if py < y { (py, y) } else { (y, py) };
+                    let mut yy = lo;
+                    while yy <= hi {
+                        grid_set(&mut grid, w, dw, dh, dx, yy.round() as isize);
+                        yy += 1.0;
+                    }
+                }
+                grid_set(&mut grid, w, dw, dh, dx, y.round() as isize);
+                grid_set(&mut grid, w, dw, dh, dx, y.round() as isize + 1);
+                prev_y = Some(y);
+            }
+            let vals = resample_max(data, w);
+            let colors: Vec<Color> = vals
+                .iter()
+                .map(|v| value_color(th, v / maxv))
+                .collect();
+            render_braille_rows(frame, area, &grid, &colors);
+        }
+        DotStyle::Stipple => {
+            // Barres en colonnes de points : un "•" par ligne remplie.
+            let vals = resample_max(data, w);
+            for cy in 0..h {
+                let row_from_bottom = h - 1 - cy;
+                let mut spans: Vec<Span<'static>> = Vec::with_capacity(w);
+                for cx in 0..w {
+                    let f = (vals[cx] / maxv).clamp(0.0, 1.0);
+                    let filled = (f * h as f32).round() as usize;
+                    let (ch, col) = if row_from_bottom < filled {
+                        ('•', value_color(th, f))
+                    } else if row_from_bottom == 0 {
+                        ('·', th.surface2)
+                    } else {
+                        (' ', th.subtext0)
+                    };
+                    spans.push(Span::styled(ch.to_string(), dim(col)));
+                }
+                let r = Rect {
+                    x: area.x,
+                    y: area.y + cy as u16,
+                    width: area.width,
+                    height: 1,
+                };
+                frame.render_widget(Paragraph::new(Line::from(spans)), r);
+            }
+        }
+        DotStyle::Density => {
+            // Matrice de points : chaque cellule braille porte k/8 points selon la valeur.
+            let vals = resample_max(data, w);
+            let mut grid = vec![0u8; w * h];
+            let mut colors: Vec<Color> = vec![th.surface2; w];
+            for cx in 0..w {
+                let f = (vals[cx] / maxv).clamp(0.0, 1.0);
+                let k = (f * 8.0).round() as usize;
+                let bits = DOT_ORDER.iter().take(k).fold(0u8, |acc, b| acc | b);
+                for cy in 0..h {
+                    grid[cy * w + cx] = bits;
+                }
+                if k > 0 {
+                    colors[cx] = value_color(th, f);
+                }
+            }
+            render_braille_rows(frame, area, &grid, &colors);
+        }
+    }
+}
+
+fn gauge_spans(
+    value: f32,
+    width: usize,
+    th: &Theme,
+    style: DotStyle,
+    col: Color,
+) -> Vec<Span<'static>> {
+    let v = value.clamp(0.0, 1.0);
+    match style {
+        DotStyle::Blocks => {
+            let filled = ((v * width as f32).round() as usize).min(width);
+            vec![
+                Span::styled("█".repeat(filled), dim(col)),
+                Span::styled("░".repeat(width - filled), dim(th.surface2)),
+            ]
+        }
+        DotStyle::Braille => {
+            let lit = (v * (width * 8) as f32).round() as usize;
+            let full = lit / 8;
+            let rem = lit % 8;
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut cur = String::new();
+            let mut cur_col: Option<Color> = None;
+            for i in 0..width {
+                let k = if i < full {
+                    8
+                } else if i == full {
+                    rem
+                } else {
+                    0
+                };
+                let bits = DOT_ORDER.iter().take(k).fold(0u8, |acc, b| acc | b);
+                let ch = if bits == 0 {
+                    ' '
+                } else {
+                    char::from_u32(0x2800 + bits as u32).unwrap_or(' ')
+                };
+                let c = if k > 0 { col } else { th.surface2 };
+                if cur_col == Some(c) {
+                    cur.push(ch);
+                } else {
+                    if !cur.is_empty() {
+                        spans.push(Span::styled(
+                            std::mem::take(&mut cur),
+                            dim(cur_col.unwrap_or(th.text)),
+                        ));
+                    }
+                    cur.push(ch);
+                    cur_col = Some(c);
+                }
+            }
+            if !cur.is_empty() {
+                spans.push(Span::styled(cur, dim(cur_col.unwrap_or(col))));
+            }
+            spans
+        }
+        DotStyle::Stipple => {
+            let dots = ((v * width as f32).round() as usize).min(width);
+            vec![
+                Span::styled("●".repeat(dots), dim(col)),
+                Span::styled("·".repeat(width - dots), dim(th.overlay0)),
+            ]
+        }
+        DotStyle::Density => {
+            let k = (v * 8.0).round() as usize;
+            let bits = DOT_ORDER.iter().take(k).fold(0u8, |acc, b| acc | b);
+            let ch = if bits == 0 {
+                ' '
+            } else {
+                char::from_u32(0x2800 + bits as u32).unwrap_or(' ')
+            };
+            let c = if k == 0 { th.surface2 } else { col };
+            vec![Span::styled(ch.to_string().repeat(width), dim(c))]
         }
     }
 }

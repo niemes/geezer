@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Sparkline};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{Accent, App, DotStyle, Msg, Role, ToolInfo, ToolStatus, truncate};
+use crate::app::{Accent, App, DotStyle, Msg, PickerKind, Role, ToolInfo, ToolStatus, truncate};
 use crate::theme::{self, Theme};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -119,10 +119,18 @@ fn inline_spans(s: &str, th: &Theme, base: Style) -> Vec<Span<'static>> {
 }
 
 fn md_line(raw: &str, th: &Theme, base: Style) -> Line<'static> {
-    if let Some(rest) = raw.strip_prefix("## ") {
+    if let Some(rest) = raw.strip_prefix("## ").or_else(|| raw.strip_prefix("### ")) {
         let mut spans = vec![Span::styled("▍ ", bold(th.orange))];
         spans.extend(inline_spans(rest, th, bold(th.yellow)));
         return Line::from(spans);
+    }
+    if let Some(rest) = raw.strip_prefix("# ") {
+        let mut spans = vec![Span::styled("▍ ", bold(th.orange))];
+        spans.extend(inline_spans(rest, th, bold(th.yellow)));
+        return Line::from(spans);
+    }
+    if raw.trim() == "---" || raw.trim() == "***" {
+        return Line::from(Span::styled("─".repeat(8), dim(th.overlay0)));
     }
     if let Some(rest) = raw.strip_prefix("- ") {
         let mut spans = vec![Span::styled("  • ", bold(th.aqua))];
@@ -255,7 +263,14 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
                 txt,
             )
         }
-        ToolStatus::Done => (th.green, format!("✓ {:.1}s", t.duration_ms as f32 / 1000.0)),
+        ToolStatus::Done => (
+            th.green,
+            if t.duration_ms == 0 {
+                "✓".to_string()
+            } else {
+                format!("✓ {:.1}s", t.duration_ms as f32 / 1000.0)
+            },
+        ),
         ToolStatus::Error => (th.red, "✗ erreur".to_string()),
     };
 
@@ -351,14 +366,39 @@ fn build_transcript(app: &App, width: usize) -> Vec<Line<'static>> {
                 out.push(Line::from(""));
                 let raw_lines: Vec<&str> = m.text.split('\n').collect();
                 let last_raw = raw_lines.len().saturating_sub(1);
+                let mut in_code = false;
                 for (i, raw) in raw_lines.iter().enumerate() {
-                    let mut line = md_line(raw, th, base);
+                    let mut line = if raw.trim_start().starts_with("```") {
+                        in_code = !in_code;
+                        let lang = raw.trim().trim_start_matches('`').trim();
+                        if in_code && !lang.is_empty() {
+                            Line::from(Span::styled(
+                                format!("  ╭─ {lang}"),
+                                dim(th.overlay0),
+                            ))
+                        } else {
+                            Line::from(Span::styled("  ╰─", dim(th.overlay0)))
+                        }
+                    } else if in_code {
+                        Line::from(vec![
+                            Span::styled("  │ ", dim(th.overlay0)),
+                            Span::styled(
+                                raw.to_string(),
+                                Style::default().fg(th.subtext1).bg(th.surface1),
+                            ),
+                        ])
+                    } else {
+                        md_line(raw, th, base)
+                    };
                     if m.streaming && i == last_raw {
                         let blink = (app.tick / 8) % 2 == 0;
                         let cursor_col = if blink { th.yellow } else { th.orange };
                         line.spans.push(Span::styled("▌", dim(cursor_col)));
                     }
                     out.push(line);
+                }
+                if in_code {
+                    out.push(Line::from(Span::styled("  ╰─", dim(th.overlay0))));
                 }
             }
             Role::Tool => {
@@ -705,6 +745,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         format!(" {} ", app.mode),
         Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD),
     ));
+    mode_line.push(Span::styled(" ⇥ Maj+Tab", dim(th.overlay0)));
     put(frame, vec![Line::from(mode_line)], &mut y);
 
     // --- EXTENSIONS (compact 2 colonnes) ---------------------------------
@@ -771,20 +812,27 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     put(frame, todo_lines, &mut y);
 }
 
-fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     let th = &app.theme;
     let follow_txt = if app.follow {
         " ⟳ suivi ".to_string()
     } else {
         format!(" ↑ scroll {} lignes ", app.scroll_back)
     };
+    let mut title = vec![
+        Span::styled(" ◉ ", dim(th.aqua)),
+        Span::styled("CONVERSATION", bold(th.text)),
+    ];
+    if !app.session_title.is_empty() {
+        title.push(Span::styled(
+            format!(" · {}", truncate(&app.session_title, 34)),
+            dim(th.subtext0),
+        ));
+    }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(th.border))
-        .title(Line::from(vec![
-            Span::styled(" ◉ ", dim(th.aqua)),
-            Span::styled("CONVERSATION", bold(th.text)),
-        ]))
+        .title(Line::from(title))
         .title_bottom(Line::from(Span::styled(follow_txt, dim(th.overlay0))).right_aligned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -798,6 +846,16 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         max_off.saturating_sub(app.scroll_back.min(max_off))
     };
+
+    // mémorise ce qui est visible (pour la sélection souris / copie)
+    app.chat_inner = inner;
+    app.chat_view = (0..view)
+        .map(|i| match lines.get(off + i) {
+            Some(l) => l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>(),
+            None => String::new(),
+        })
+        .collect();
+
     let paragraph = Paragraph::new(lines).scroll((off as u16, 0));
     frame.render_widget(paragraph, inner);
 
@@ -897,6 +955,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         "tool" => "outil",
         "stream" => "génération",
         "thinking" => "réflexion",
+        "replay" => "reprise",
         _ => "prêt",
     };
     let status_line = Line::from(vec![
@@ -998,7 +1057,9 @@ fn draw_throughput(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
-    let border_col = if app.input.starts_with('/') {
+    let border_col = if app.pending_permission.is_some() {
+        theme::cycle(&[th.yellow, th.orange], app.tick, 12.0)
+    } else if app.input.starts_with('/') {
         th.yellow
     } else if !app.input.is_empty() {
         th.aqua
@@ -1008,9 +1069,9 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let hint = if app.pending_permission.is_some() {
         " y autoriser · a toujours · n refuser "
     } else if app.is_busy() {
-        " Entrée file d'attente · PgUp/PgDn défiler · Ctrl+C annuler "
+        " Entrée mettre en file · PgUp/PgDn défiler · Ctrl+C annuler "
     } else {
-        " Entrée envoyer · / commandes · PgUp/PgDn défiler · Ctrl+C quitter "
+        " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · glisser pour copier · Ctrl+Y copie réponse "
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1019,73 +1080,92 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
             Span::styled(" ✎ ", bold(th.aqua)),
             Span::styled("MESSAGE", bold(th.text)),
         ]))
-        .title_bottom(
-            Line::from(Span::styled(hint, dim(th.overlay0)))
-            .right_aligned(),
-        );
+        .title_bottom(Line::from(Span::styled(hint, dim(th.overlay0))).right_aligned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut spans: Vec<Span<'static>> = vec![Span::styled("❯ ", bold(th.orange))];
+    let text_w = (inner.width as usize).saturating_sub(2).max(1);
+
     if app.input.is_empty() {
-        spans.push(Span::styled(
-            if app.real { "Écris un message à goose… (goose acp)" } else { "Écris un message à goose…" },
-            Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
-        ));
-    } else {
-        spans.push(Span::styled(app.input.clone(), Style::default().fg(th.text)));
-        let blink = (app.tick / 8) % 2 == 0;
-        spans.push(Span::styled(
-            "▌",
-            dim(if blink { th.yellow } else { th.surface1 }),
-        ));
+        let spans = vec![
+            Span::styled("❯ ", bold(th.orange)),
+            Span::styled(
+                if app.real { "Écris un message à goose… (goose acp)" } else { "Écris un message à goose…" },
+                Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+        return if app.live { Some((inner.x + 2, inner.y)) } else { None };
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+
+    // wrapping de l'input (avec position du curseur écran)
+    let mut lines: Vec<Vec<char>> = vec![Vec::new()];
+    let mut cursor_pos = (0usize, 0usize);
+    let mut cur_w = 0usize;
+    let mut idx = 0usize; // offset octet, comme app.cursor
+    let mut cursor_placed = false;
+    for ch in app.input.chars() {
+        if idx == app.cursor {
+            cursor_pos = (lines.len() - 1, cur_w);
+            cursor_placed = true;
+        }
+        if ch == '\n' {
+            lines.push(Vec::new());
+            cur_w = 0;
+        } else {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            if cur_w + cw > text_w {
+                lines.push(Vec::new());
+                cur_w = 0;
+            }
+            lines.last_mut().unwrap().push(ch);
+            cur_w += cw;
+        }
+        idx += ch.len_utf8();
+    }
+    if !cursor_placed {
+        cursor_pos = (lines.len() - 1, cur_w);
+    }
+
+    let max_rows = inner.height as usize;
+    let mut out_lines: Vec<Line<'static>> = Vec::new();
+    for (i, chars) in lines.iter().take(max_rows).enumerate() {
+        let prefix = if i == 0 {
+            Span::styled("❯ ", bold(th.orange))
+        } else {
+            Span::styled("  ", Style::default())
+        };
+        let mut spans = vec![prefix];
+        let text: String = chars.iter().collect();
+        spans.push(Span::styled(text, Style::default().fg(th.text)));
+        if !app.live && i == cursor_pos.0 {
+            let blink = (app.tick / 8) % 2 == 0;
+            spans.push(Span::styled("▌", dim(if blink { th.yellow } else { th.orange })));
+        }
+        out_lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(out_lines), inner);
 
     if app.live {
-        let x = inner.x + 2 + UnicodeWidthStr::width(app.input.as_str()) as u16;
+        let x = inner.x + 2 + cursor_pos.1 as u16;
+        let y = inner.y + cursor_pos.0 as u16;
         let x = x.min(inner.x + inner.width.saturating_sub(1));
-        Some((x, inner.y))
+        let y = y.min(inner.y + inner.height.saturating_sub(1));
+        Some((x, y))
     } else {
         None
     }
 }
 
-fn slash_list(app: &App) -> Vec<(String, String)> {
-    if app.commands.is_empty() {
-        SLASH_SUGGESTIONS
-            .iter()
-            .map(|(c, d)| (c.to_string(), d.to_string()))
-            .collect()
-    } else {
-        app.commands
-            .iter()
-            .map(|(name, desc)| {
-                let cmd = if name.starts_with('/') {
-                    name.clone()
-                } else {
-                    format!("/{name}")
-                };
-                (cmd, desc.clone())
-            })
-            .collect()
-    }
-}
-
 fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
     let th = &app.theme;
-    let typed = app.input.trim_start();
-    let all = slash_list(app);
-    let matches: Vec<&(String, String)> = all
-        .iter()
-        .filter(|(cmd, _)| cmd.starts_with(typed) || typed == "/")
-        .collect();
+    let matches = app.slash_matches();
     if matches.is_empty() {
         return;
     }
-    let n = matches.len().min(5);
+    let n = matches.len().min(6);
     let height = (n + 2) as u16;
-    let width = 54u16.min(frame.area().width);
+    let width = 60u16.min(frame.area().width);
     let x = input_area.x + 2;
     let y = input_area.y.saturating_sub(height);
     let popup = Rect { x, y: y.max(frame.area().y), width, height };
@@ -1098,13 +1178,15 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
         .title(Line::from(vec![
             Span::styled(" ⌘ ", dim(th.yellow)),
             Span::styled("COMMANDES", bold(th.text)),
-        ]));
+        ]))
+        .title(Line::from(Span::styled(" Tab compléter · ↑↓ ", dim(th.overlay0))).right_aligned());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let sel = app.slash_sel % matches.len().max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (i, (cmd, desc)) in matches.iter().take(n).enumerate() {
-        let highlight = i == 0;
+        let highlight = i == sel;
         let style = if highlight {
             Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD)
         } else {
@@ -1113,7 +1195,10 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
         lines.push(Line::from(vec![
             Span::styled(if highlight { " ▸ " } else { "   " }.to_string(), style),
             Span::styled(format!("{:<12}", cmd), style),
-            Span::styled(format!(" {}", truncate(desc, (inner.width as usize).saturating_sub(18))), if highlight { style } else { dim(th.subtext0) }),
+            Span::styled(
+                format!(" {}", truncate(desc, (inner.width as usize).saturating_sub(18))),
+                if highlight { style } else { dim(th.subtext0) },
+            ),
         ]));
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1173,9 +1258,67 @@ fn draw_permission_box(frame: &mut Frame, input_area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
+    let Some(p) = &app.picker else { return };
+    let th = &app.theme;
+    let items = app.picker_items();
+    if items.is_empty() {
+        return;
+    }
+    let (title, icon) = match p.kind {
+        PickerKind::Resume => ("REPRENDRE UNE SESSION", "⟲"),
+        PickerKind::Model => ("CHOISIR UN MODÈLE", "◆"),
+        PickerKind::Provider => ("CHOISIR UN PROVIDER", "◆"),
+    };
+    let visible = items.len().min(9);
+    let height = (visible + 2) as u16;
+    let width = 78u16.min(frame.area().width.saturating_sub(4));
+    let x = input_area.x + 2;
+    let y = input_area.y.saturating_sub(height);
+    let popup = Rect { x, y: y.max(frame.area().y), width, height };
+
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.aqua))
+        .style(Style::default().bg(th.surface1))
+        .title(Line::from(vec![
+            Span::styled(format!(" {icon} "), dim(th.aqua)),
+            Span::styled(title, bold(th.text)),
+        ]))
+        .title(Line::from(Span::styled(" ↑↓ choisir · Entrée valider · Esc annuler ", dim(th.overlay0))).right_aligned());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let sel = p.sel.min(items.len().saturating_sub(1));
+    let start = if sel >= visible { sel + 1 - visible } else { 0 };
+    let inner_w = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, (_, label, detail)) in items.iter().enumerate().skip(start).take(visible) {
+        let highlight = i == sel;
+        let style = if highlight {
+            Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.text)
+        };
+        let lbl = fit(label, inner_w.saturating_sub(20));
+        let det_w = inner_w.saturating_sub(UnicodeWidthStr::width(lbl.as_str()) + 6);
+        lines.push(Line::from(vec![
+            Span::styled(if highlight { " ▸ " } else { "   " }.to_string(), style),
+            Span::styled(lbl, style),
+            Span::styled("  ", style),
+            Span::styled(
+                truncate(detail, det_w.max(6)),
+                if highlight { style } else { dim(th.overlay0) },
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let left = " ◈ geezer 0.1 — custom goose TUI · Claude Code × SuperSeedr";
+    let left = " ◈ geezer 0.1 — custom goose TUI · molette = scroll · glisser = sélectionner/copier";
     let right = format!(
         "session #{} · {} · {} ",
         fit(&app.session, 14), app.provider, app.model
@@ -1196,15 +1339,18 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 // Entrée principale de rendu
 // ---------------------------------------------------------------------------
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let th = &app.theme;
     // fond global
     frame.render_widget(Block::default().style(Style::default().bg(th.bg)), area);
 
+    let input_lines = input_line_count(app, area.width.saturating_sub(4));
+    let input_h = 2 + input_lines; // bordures + lignes wrappées
+
     let rows = Layout::vertical([
         Constraint::Min(12),
-        Constraint::Length(3),
+        Constraint::Length(input_h),
         Constraint::Length(1),
     ])
     .split(area);
@@ -1232,8 +1378,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_activity(frame, right[1], app);
     draw_throughput(frame, right[2], app);
 
+    // surbrillance de la sélection souris dans la conversation
+    if let Some(sel) = app.sel {
+        highlight_selection(frame, app, sel);
+    }
+
     let cursor = draw_input(frame, input_area, app);
-    if app.pending_permission.is_some() {
+    if app.picker.is_some() {
+        draw_picker(frame, input_area, app);
+    } else if app.pending_permission.is_some() {
         draw_permission_box(frame, input_area, app);
     } else if app.input.starts_with('/') {
         draw_slash_popup(frame, input_area, app);
@@ -1241,12 +1394,62 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_footer(frame, footer, app);
 
     if let Some((x, y)) = cursor {
-        if !app.input.starts_with('/') {
+        if app.pending_permission.is_none() && app.picker.is_none() && !app.input.starts_with('/') {
             frame.set_cursor_position((x, y));
         }
     }
 }
 
+fn highlight_selection(frame: &mut Frame, app: &App, sel: crate::app::Selection) {
+    let inner = app.chat_inner;
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let clamp = |p: (u16, u16)| -> (u16, u16) {
+        (
+            p.0.clamp(inner.x, inner.x + inner.width.saturating_sub(1)),
+            p.1.clamp(inner.y, inner.y + inner.height.saturating_sub(1)),
+        )
+    };
+    let (a_x, a_y) = clamp(sel.anchor);
+    let (c_x, c_y) = clamp(sel.cursor);
+    let ((sx, sy), (ex, ey)) = if (a_y, a_x) <= (c_y, c_x) {
+        ((a_x, a_y), (c_x, c_y))
+    } else {
+        ((c_x, c_y), (a_x, a_y))
+    };
+    let buf = frame.buffer_mut();
+    for y in sy..=ey {
+        let x0 = if y == sy { sx } else { inner.x };
+        let x1 = if y == ey { ex } else { inner.x + inner.width.saturating_sub(1) };
+        for x in x0..=x1 {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+        }
+    }
+}
+
+/// Nombre de lignes affichées par l'input (wrap sur la largeur donnée).
+fn input_line_count(app: &App, text_w: u16) -> u16 {
+    let w = text_w.max(10) as usize;
+    let mut lines: usize = 1;
+    let mut cur = 0usize;
+    for ch in app.input.chars() {
+        if ch == '\n' {
+            lines += 1;
+            cur = 0;
+            continue;
+        }
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        if cur + cw > w {
+            lines += 1;
+            cur = 0;
+        }
+        cur += cw;
+    }
+    lines.clamp(1, 6) as u16
+}
 
 // ---------------------------------------------------------------------------
 // Charts & gauges « en points » (styles braille / stipple / density)

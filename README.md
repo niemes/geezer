@@ -47,13 +47,32 @@ Option visuelle : `--style mix|blocks|braille|stipple|density` — défaut **mix
 sparklines/charts en **braille** (petits points) + gauges et barres de chargement
 (tools dans le chat, contexte, effort) en **densité** (points pleins).
 
-Raccourcis :
-- `Entrée` : envoyer le message ; taper `/` ouvre la popup des commandes goose
-  (`/compact`, `/mode`, `/status`… fournies par `available_commands_update`)
-- demande de permission d'un outil : `y` autoriser une fois · `a` toujours · `n` refuser
-- `Ctrl+C` : annule le tour en cours (`session/cancel`) ; quand rien ne tourne, quitte
-- `Esc` : efface l'input, ou annule le tour en cours, ou quitte si tout est vide
-- `PgUp`/`PgDn` : scroller (ça décroche le « suivi »), `End` pour recoller en bas
+### Raccourcis & UX
+
+- **Sélection/copie** : glisse la souris dans la colonne CONVERSATION pour sélectionner
+  uniquement le texte du chat (surlignage en inverse) → copié automatiquement à la relâche
+  (OSC 52 + `wl-copy`). `Ctrl+Y` ou `/copy` copie la dernière réponse complète.
+  La sélection native du terminal reste dispo avec `Maj+glisser` (kitty).
+- **Souris** : molette = scroll de la conversation (décroche le suivi, `End`/scroll bas pour recoller).
+- **Input multi-ligne** : `Entrée` envoyer · `Maj+Entrée` ou `Ctrl+J` nouvelle ligne ·
+  collage bracketed-paste · édition complète (`←→`, `Home/End`, `Ctrl+A/E/U/K/W`, `Alt+Retour`,
+  `Suppr`) · `↑/↓` = historique des messages · `Ctrl+U` efface la ligne.
+- **Commandes slash** : taper `/` ouvre la popup (commandes goose + locales), `Tab` complète,
+  `↑↓` navigue. Locales : `/resume`, `/model`, `/provider`, `/clear`, `/copy`, `/help`, `/quit`.
+- **`Maj+Tab`** : cycle le mode d'approbation goose (`auto → approve → smart_approve`),
+  affiché dans la sidebar (MODE).
+- **`/resume`** : picker des sessions goose précédentes (titre, id, nb messages, date, cwd) ;
+  la session est rechargée et tout l'historique (messages, appels d'outils) est rejoué.
+- **`/model` / `/provider`** : picker des modèles / providers disponibles sur la session
+  (via `session/set_config_option`), mise à jour live du header.
+- **File d'attente** : si tu envoies un message pendant que goose travaille, il est mis en file
+  et envoyé automatiquement à la fin du tour en cours.
+- **Permissions d'outils** (mode `approve` / `smart_approve`) : boîte au-dessus de l'input,
+  `y` autoriser une fois · `a` toujours · `n` refuser.
+- **`Ctrl+C`** : annule le tour en cours (`session/cancel`) ; au repos, quitte. `Esc` : ferme
+  picker/popup, efface l'input, annule le tour, ou quitte.
+- **Markdown** : titres, gras, `code inline`, blocs de code ``` avec cadre, listes, séparateurs.
+- **`PgUp`/`PgDn`** : scroller la conversation (indicateur de position `n / total lignes`).
 
 ## Captures headless (sans terminal)
 
@@ -138,9 +157,9 @@ L'export SVG résout les couleurs ANSI avec le `colors.toml` du thème Omarchy :
 le même état que le mode démo. Le rendu (`src/ui.rs`), le thème (`src/theme.rs`) et
 l'export (`src/snapshot.rs`) sont indépendants du backend.
 
-Limites connues du POC : pas encore de reprise de session (`--resume`), titres de
-session non affichés dans la sidebar, effort/thinking affichés de façon statique,
-et le backend ACP ne gère qu'une session à la fois.
+Limites connues du POC : l'effort (`high`) et le compteur de thinking sont indicatifs,
+le thinking n'est pas déployé dans le transcript, et on ne peut pas encore supprimer
+une session ni changer de modèle via un argument CLI (utiliser `/model` ou `--resume`-like `/resume`).
 
 ## Licence
 

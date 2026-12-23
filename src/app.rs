@@ -2,14 +2,15 @@
 //!
 //! Dans le fork goose, ce module est remplacé par un adaptateur qui consomme
 //! le flux `AgentEvent` (oi_kit_agent::events::AgentEvent) du vrai agent.
-use std::collections::VecDeque;
-
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::sync::mpsc::Sender;
+
+use ratatui::layout::Rect;
 
 use serde_json::Value;
 
-use crate::acp::{AcpCmd, AcpEvent};
+use crate::acp::{AcpCmd, AcpEvent, ConfigState, SessionEntry};
 use crate::git::{self, GitInfo};
 use crate::theme::Theme;
 
@@ -122,6 +123,25 @@ pub fn demo_rate(t: i64) -> u64 {
     v.clamp(6.0, 72.0) as u64
 }
 
+#[derive(Clone, Copy)]
+pub struct Selection {
+    /// coordonnées écran (col, row) de l'ancre et du curseur
+    pub anchor: (u16, u16),
+    pub cursor: (u16, u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    Resume,
+    Model,
+    Provider,
+}
+
+pub struct Picker {
+    pub kind: PickerKind,
+    pub sel: usize,
+}
+
 pub struct PendingPermission {
     pub id: Value,
     pub title: String,
@@ -183,6 +203,24 @@ pub struct App {
     pub recent: Vec<(u64, u64)>,
     pub commands: Vec<(String, String)>,
     pub session_title: String,
+
+    // UX : édition de l'input, historique, file d'attente, sélection souris
+    pub cursor: usize,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub queue: VecDeque<String>,
+    pub sel: Option<Selection>,
+    pub chat_inner: Rect,
+    pub chat_view: Vec<String>,
+    pub slash_sel: usize,
+
+    // ACP : modes, modèles/providers, reprise de session
+    pub modes: Vec<String>,
+    pub model_options: Vec<(String, String)>,
+    pub provider_options: Vec<(String, String)>,
+    pub sessions: Vec<SessionEntry>,
+    pub picker: Option<Picker>,
+    pub replaying: bool,
 }
 
 impl App {
@@ -250,6 +288,20 @@ impl App {
             recent: Vec::new(),
             commands: Vec::new(),
             session_title: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            queue: VecDeque::new(),
+            sel: None,
+            chat_inner: Rect::default(),
+            chat_view: Vec::new(),
+            slash_sel: 0,
+            modes: Vec::new(),
+            model_options: Vec::new(),
+            provider_options: Vec::new(),
+            sessions: Vec::new(),
+            picker: None,
+            replaying: false,
         };
         if demo {
             app.seed_transcript();
@@ -346,6 +398,8 @@ impl App {
             "stream"
         } else if self.prompt_in_flight {
             "thinking"
+        } else if self.replaying {
+            "replay"
         } else {
             "idle"
         }
@@ -410,6 +464,525 @@ impl App {
     }
 
     // ------------------------------------------------------------------
+    // Édition de l'input (curseur = offset en octets, toujours sur un char)
+    // ------------------------------------------------------------------
+
+    pub fn input_insert(&mut self, text: &str) {
+        let at = self.cursor.min(self.input.len());
+        self.input.insert_str(at, text);
+        self.cursor = at + text.len();
+        self.history_idx = None;
+        self.slash_sel = 0;
+    }
+
+    fn prev_boundary(&self, at: usize) -> usize {
+        let mut i = at.min(self.input.len());
+        if i == 0 {
+            return 0;
+        }
+        i -= 1;
+        while i > 0 && !self.input.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    pub fn input_backspace(&mut self) {
+        let at = self.cursor.min(self.input.len());
+        if at == 0 {
+            return;
+        }
+        let p = self.prev_boundary(at);
+        self.input.replace_range(p..at, "");
+        self.cursor = p;
+        self.history_idx = None;
+    }
+
+    pub fn input_delete(&mut self) {
+        let at = self.cursor.min(self.input.len());
+        if at >= self.input.len() {
+            return;
+        }
+        let mut n = at + 1;
+        while n < self.input.len() && !self.input.is_char_boundary(n) {
+            n += 1;
+        }
+        self.input.replace_range(at..n, "");
+        self.history_idx = None;
+    }
+
+    pub fn input_left(&mut self) {
+        self.cursor = self.prev_boundary(self.cursor);
+    }
+
+    pub fn input_right(&mut self) {
+        let at = self.cursor.min(self.input.len());
+        if at >= self.input.len() {
+            return;
+        }
+        let mut n = at + 1;
+        while n < self.input.len() && !self.input.is_char_boundary(n) {
+            n += 1;
+        }
+        self.cursor = n;
+    }
+
+    pub fn input_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn input_end(&mut self) {
+        self.cursor = self.input.len();
+    }
+
+    /// Ctrl+U : efface du début jusqu'au curseur.
+    pub fn input_kill_to_start(&mut self) {
+        let at = self.cursor.min(self.input.len());
+        self.input.replace_range(..at, "");
+        self.cursor = 0;
+        self.history_idx = None;
+    }
+
+    /// Ctrl+K : efface du curseur jusqu'à la fin de la ligne.
+    pub fn input_kill_to_end(&mut self) {
+        let at = self.cursor.min(self.input.len());
+        let rest = &self.input[at..];
+        let cut = rest.find('\n').map(|i| at + i).unwrap_or(self.input.len());
+        self.input.replace_range(at..cut, "");
+        self.history_idx = None;
+    }
+
+    /// Ctrl+W / Alt+Backspace : efface le mot précédent.
+    pub fn input_kill_word(&mut self) {
+        let at = self.cursor.min(self.input.len());
+        if at == 0 {
+            return;
+        }
+        let bytes = self.input.as_bytes();
+        let mut i = at;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        self.input.replace_range(i..at, "");
+        self.cursor = i;
+        self.history_idx = None;
+    }
+
+    pub fn input_set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.input = text;
+    }
+
+    pub fn input_clear(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.history_idx = None;
+        self.slash_sel = 0;
+    }
+
+    /// Flèche haut : entrée précédente de l'historique.
+    pub fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match self.history_idx {
+            None => self.history.len() - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_idx = Some(next);
+        let txt = self.history[next].clone();
+        self.input_set(txt);
+    }
+
+    /// Flèche bas : entrée suivante (ou vide après la dernière).
+    pub fn history_next(&mut self) {
+        let Some(i) = self.history_idx else {
+            return;
+        };
+        if i + 1 < self.history.len() {
+            self.history_idx = Some(i + 1);
+            let txt = self.history[i + 1].clone();
+            self.input_set(txt);
+        } else {
+            self.history_idx = None;
+            self.input_clear();
+        }
+    }
+
+    pub fn push_history(&mut self, text: &str) {
+        if !text.trim().is_empty() && self.history.last().map(|s| s.as_str()) != Some(text) {
+            self.history.push(text.to_string());
+            if self.history.len() > 200 {
+                self.history.remove(0);
+            }
+        }
+        self.history_idx = None;
+    }
+
+    /// Commandes slash : celles fournies par goose + locales à geezer.
+    pub fn slash_candidates(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .commands
+            .iter()
+            .map(|(name, desc)| {
+                let cmd = if name.starts_with('/') {
+                    name.clone()
+                } else {
+                    format!("/{name}")
+                };
+                (cmd, desc.clone())
+            })
+            .collect();
+        let local = [
+            ("/resume", "Reprendre une session goose précédente"),
+            ("/model", "Changer de modèle"),
+            ("/provider", "Changer de provider"),
+            ("/clear", "Effacer la conversation"),
+            ("/copy", "Copier la dernière réponse dans le presse-papier"),
+            ("/help", "Aide et raccourcis"),
+            ("/quit", "Quitter geezer"),
+        ];
+        for (c, d) in local {
+            if !out.iter().any(|(n, _)| n == c) {
+                out.push((c.to_string(), d.to_string()));
+            }
+        }
+        out
+    }
+
+    pub fn slash_matches(&self) -> Vec<(String, String)> {
+        let typed = self.input.trim_start();
+        self.slash_candidates()
+            .into_iter()
+            .filter(|(cmd, _)| cmd.starts_with(typed) || typed == "/")
+            .collect()
+    }
+
+    pub fn handle_submit(&mut self, text: String) -> bool {
+        // renvoie true si geezer doit quitter
+        let t = text.trim().to_string();
+        if t.is_empty() {
+            return false;
+        }
+        self.push_history(&t);
+        match t.as_str() {
+            "/quit" | "/exit" | "/q" => return true,
+            "/clear" => {
+                self.msgs.clear();
+                self.stream_idx = None;
+                self.tool_idx = None;
+                self.tool_index.clear();
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "✦",
+                    accent: Accent::Aqua,
+                    text: "conversation effacée".into(),
+                });
+                return false;
+            }
+            "/copy" => {
+                self.copy_last_reply();
+                return false;
+            }
+            "/resume" => {
+                if self.real {
+                    if let Some(tx) = &self.acp_tx {
+                        let _ = tx.send(AcpCmd::ListSessions);
+                    }
+                    self.activity.push(Activity {
+                        tick: self.tick,
+                        glyph: "⌛",
+                        accent: Accent::Aqua,
+                        text: "chargement des sessions goose…".into(),
+                    });
+                }
+                return false;
+            }
+            "/model" => {
+                if self.model_options.is_empty() {
+                    self.activity.push(Activity {
+                        tick: self.tick,
+                        glyph: "✗",
+                        accent: Accent::Red,
+                        text: "aucun modèle disponible (pas connecté ?)".into(),
+                    });
+                } else {
+                    let cur = self
+                        .model_options
+                        .iter()
+                        .position(|(v, _)| v == &self.model)
+                        .unwrap_or(0);
+                    self.picker = Some(Picker { kind: PickerKind::Model, sel: cur });
+                }
+                return false;
+            }
+            "/provider" => {
+                if self.provider_options.is_empty() {
+                    self.activity.push(Activity {
+                        tick: self.tick,
+                        glyph: "✗",
+                        accent: Accent::Red,
+                        text: "aucun provider disponible (pas connecté ?)".into(),
+                    });
+                } else {
+                    let cur = self
+                        .provider_options
+                        .iter()
+                        .position(|(v, _)| v == &self.provider)
+                        .unwrap_or(0);
+                    self.picker = Some(Picker { kind: PickerKind::Provider, sel: cur });
+                }
+                return false;
+            }
+            "/help" => {
+                self.msgs.push(Msg {
+                    role: Role::System,
+                    text: "Entrée envoyer · Maj+Entrée / Ctrl+J nouvelle ligne · Tab compléter une commande / · Flèches ↑↓ historique · PgUp/PgDn ou molette défiler · glisser-déposer souris pour sélectionner et copier · Ctrl+Y copier la dernière réponse · Ctrl+C annuler / quitter".into(),
+                    tool: None,
+                    streaming: false,
+                });
+                self.follow = true;
+                self.scroll_back = 0;
+                return false;
+            }
+            _ => {}
+        }
+        if self.real {
+            self.begin_prompt(t);
+        } else {
+            self.start_reply(&t);
+        }
+        false
+    }
+
+    fn apply_config(&mut self, cfg: ConfigState) {
+        if !cfg.modes.is_empty() {
+            self.modes = cfg.modes;
+        }
+        if !cfg.mode_current.is_empty() {
+            self.mode = cfg.mode_current;
+        }
+        if !cfg.provider_options.is_empty() {
+            let changed = !cfg.provider_current.is_empty() && cfg.provider_current != self.provider;
+            if !cfg.provider_current.is_empty() {
+                self.provider = cfg.provider_current;
+            }
+            self.provider_options = cfg.provider_options;
+            if changed {
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "◆",
+                    accent: Accent::Aqua,
+                    text: format!("provider → {}", self.provider),
+                });
+            }
+        }
+        if !cfg.model_options.is_empty() {
+            let changed = !cfg.model_current.is_empty() && cfg.model_current != self.model;
+            if !cfg.model_current.is_empty() {
+                self.model = cfg.model_current;
+            }
+            self.model_options = cfg.model_options;
+            if changed {
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "◆",
+                    accent: Accent::Aqua,
+                    text: format!("modèle → {}", self.model),
+                });
+            }
+        }
+    }
+
+    /// Maj+Tab : cycle auto → approve → smart_approve (comme Claude Code).
+    pub fn cycle_mode(&mut self) {
+        let list: Vec<String> = if self.modes.is_empty() {
+            vec!["auto".into(), "approve".into(), "smart_approve".into()]
+        } else {
+            self.modes.clone()
+        };
+        if list.is_empty() {
+            return;
+        }
+        let cur = list.iter().position(|m| m == &self.mode).unwrap_or(0);
+        let next = list[(cur + 1) % list.len()].clone();
+        self.mode = next.clone();
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::SetMode(next.clone()));
+        }
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "⇥",
+            accent: Accent::Aqua,
+            text: format!("mode → {next}"),
+        });
+    }
+
+    pub fn picker_items(&self) -> Vec<(String, String, String)> {
+        // (clé, libellé, détail)
+        let Some(p) = &self.picker else { return Vec::new() };
+        match p.kind {
+            PickerKind::Resume => self
+                .sessions
+                .iter()
+                .map(|s| {
+                    let date = s.updated.get(..16).unwrap_or(&s.updated).replace('T', " ");
+                    let detail = format!("_{} · {} msg · {} · {}", s.id, s.messages, date, s.cwd);
+                    (s.id.clone(), s.title.clone(), detail)
+                })
+                .collect(),
+            PickerKind::Model => self
+                .model_options
+                .iter()
+                .map(|(v, n)| (v.clone(), n.clone(), v.clone()))
+                .collect(),
+            PickerKind::Provider => self
+                .provider_options
+                .iter()
+                .map(|(v, n)| (v.clone(), n.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn picker_apply(&mut self) {
+        let Some(p) = self.picker.take() else { return };
+        let items = self.picker_items_for(p.kind);
+        let Some((key, label, _)) = items.get(p.sel % items.len().max(1)).cloned() else {
+            return;
+        };
+        match p.kind {
+            PickerKind::Resume => {
+                let cwd = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == key)
+                    .map(|s| s.cwd.clone())
+                    .unwrap_or_else(|| self.cwd.clone());
+                // reset transcript, la reprise va rejouer l'historique
+                self.msgs.clear();
+                self.stream_idx = None;
+                self.tool_idx = None;
+                self.tool_index.clear();
+                self.queue.clear();
+                self.prompt_in_flight = false;
+                self.replaying = true;
+                self.session = key.clone();
+                self.session_title = label.clone();
+                self.follow = true;
+                self.scroll_back = 0;
+                if let Some(tx) = &self.acp_tx {
+                    let _ = tx.send(AcpCmd::LoadSession { session_id: key, cwd });
+                }
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "⟲",
+                    accent: Accent::Aqua,
+                    text: format!("reprise de #{}…", self.session),
+                });
+            }
+            PickerKind::Model => {
+                if let Some(tx) = &self.acp_tx {
+                    let _ = tx.send(AcpCmd::SetConfig {
+                        config_id: "model".into(),
+                        value: key,
+                    });
+                }
+            }
+            PickerKind::Provider => {
+                if let Some(tx) = &self.acp_tx {
+                    let _ = tx.send(AcpCmd::SetConfig {
+                        config_id: "provider".into(),
+                        value: key,
+                    });
+                }
+            }
+        }
+    }
+
+    fn picker_items_for(&self, kind: PickerKind) -> Vec<(String, String, String)> {
+        match kind {
+            PickerKind::Resume => self
+                .sessions
+                .iter()
+                .map(|s| {
+                    let date = s.updated.get(..16).unwrap_or(&s.updated).replace('T', " ");
+                    let detail = format!("#{} · {} msg · {} · {}", s.id, s.messages, date, s.cwd);
+                    (s.id.clone(), s.title.clone(), detail)
+                })
+                .collect(),
+            PickerKind::Model => self
+                .model_options
+                .iter()
+                .map(|(v, n)| (v.clone(), n.clone(), v.clone()))
+                .collect(),
+            PickerKind::Provider => self
+                .provider_options
+                .iter()
+                .map(|(v, n)| (v.clone(), n.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn copy_last_reply(&mut self) {
+        let txt = self
+            .msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && !m.text.trim().is_empty())
+            .map(|m| m.text.clone());
+        match txt {
+            Some(t) => {
+                copy_to_clipboard(&t);
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "⎘",
+                    accent: Accent::Aqua,
+                    text: format!("réponse copiée ({} car.)", t.chars().count()),
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// Texte sélectionné à la souris dans la colonne conversation.
+    pub fn selection_text(&self) -> Option<String> {
+        let sel = self.sel?;
+        let inner = self.chat_inner;
+        if inner.width == 0 || inner.height == 0 || self.chat_view.is_empty() {
+            return None;
+        }
+        let clamp = |p: (u16, u16)| -> (usize, usize) {
+            let x = p.0.saturating_sub(inner.x).min(inner.width.saturating_sub(1)) as usize;
+            let y = p.1.saturating_sub(inner.y).min(inner.height.saturating_sub(1)) as usize;
+            (y, x)
+        };
+        let (mut r1, mut c1) = clamp(sel.anchor);
+        let (mut r2, mut c2) = clamp(sel.cursor);
+        if (r1, c1) > (r2, c2) {
+            std::mem::swap(&mut r1, &mut r2);
+            std::mem::swap(&mut c1, &mut c2);
+        }
+        let mut out: Vec<String> = Vec::new();
+        for r in r1..=r2 {
+            let Some(row) = self.chat_view.get(r) else { continue };
+            let from = if r == r1 { c1 } else { 0 };
+            let to = if r == r2 { Some(c2 + 1) } else { None };
+            let s = slice_cols(row, from, to);
+            out.push(s.trim_end().to_string());
+        }
+        let text = out.join("\n");
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Mode réel : ACP (goose acp)
     // ------------------------------------------------------------------
 
@@ -419,29 +992,40 @@ impl App {
     }
 
     pub fn begin_prompt(&mut self, text: String) {
-        if self.busy_sending() {
-            return;
-        }
         self.turns += 1;
         self.thinking_tokens = 0;
-        self.prompt_in_flight = true;
         self.msgs.push(Msg {
             role: Role::User,
             text: text.clone(),
             tool: None,
             streaming: false,
         });
+        self.follow = true;
+        self.scroll_back = 0;
+        if self.prompt_in_flight {
+            self.queue.push_back(text.clone());
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "…",
+                accent: Accent::Subtext,
+                text: format!("en file d'attente : {}", truncate(&text, 40)),
+            });
+            return;
+        }
         self.activity.push(Activity {
             tick: self.tick,
             glyph: "✉",
             accent: Accent::Orange,
             text: format!("user: {}", truncate(&text, 48)),
         });
+        self.send_prompt_now(text);
+    }
+
+    fn send_prompt_now(&mut self, text: String) {
+        self.prompt_in_flight = true;
         if let Some(tx) = &self.acp_tx {
             let _ = tx.send(AcpCmd::Prompt(text));
         }
-        self.follow = true;
-        self.scroll_back = 0;
     }
 
     fn busy_sending(&self) -> bool {
@@ -449,6 +1033,7 @@ impl App {
     }
 
     pub fn cancel_prompt(&mut self) {
+        self.queue.clear();
         if let Some(tx) = &self.acp_tx {
             let _ = tx.send(AcpCmd::Cancel);
         }
@@ -516,11 +1101,15 @@ impl App {
                 self.commands = cmds;
             }
             AcpEvent::Thought(t) => {
-                self.note_tokens(&t);
-                self.thinking_tokens += ((t.len() as f64) / 4.0).ceil().max(1.0) as u64;
+                if !self.replaying {
+                    self.note_tokens(&t);
+                    self.thinking_tokens += ((t.len() as f64) / 4.0).ceil().max(1.0) as u64;
+                }
             }
             AcpEvent::Text(t) => {
-                self.note_tokens(&t);
+                if !self.replaying {
+                    self.note_tokens(&t);
+                }
                 match self.stream_idx {
                     Some(idx) => self.msgs[idx].text.push_str(&t),
                     None => {
@@ -579,7 +1168,11 @@ impl App {
                                     t.output = t.output[start..].to_vec();
                                 }
                                 t.status = ToolStatus::Done;
-                                t.duration_ms = (self.tick.saturating_sub(t.started_tick)) * 33;
+                                t.duration_ms = if self.replaying {
+                                    0
+                                } else {
+                                    (self.tick.saturating_sub(t.started_tick)) * 33
+                                };
                                 self.tool_idx = None;
                             }
                             "failed" | "error" => {
@@ -635,12 +1228,72 @@ impl App {
                     accent: Accent::Purple,
                     text: txt,
                 });
+                if let Some(next) = self.queue.pop_front() {
+                    self.activity.push(Activity {
+                        tick: self.tick,
+                        glyph: "✉",
+                        accent: Accent::Orange,
+                        text: format!("file → {}", truncate(&next, 44)),
+                    });
+                    self.send_prompt_now(next);
+                }
             }
             AcpEvent::Permission { id, title, options } => {
                 self.pending_permission = Some(PendingPermission {
                     id,
                     title,
                     options,
+                });
+            }
+            AcpEvent::UserText(t) => {
+                if let Some(idx) = self.stream_idx.take() {
+                    self.msgs[idx].streaming = false;
+                }
+                let append = matches!(self.msgs.last(), Some(m) if m.role == Role::User && m.streaming);
+                if append {
+                    if let Some(m) = self.msgs.last_mut() {
+                        m.text.push_str(&t);
+                    }
+                } else {
+                    self.msgs.push(Msg {
+                        role: Role::User,
+                        text: t,
+                        tool: None,
+                        streaming: true,
+                    });
+                }
+            }
+            AcpEvent::Config(cfg) => self.apply_config(cfg),
+            AcpEvent::Sessions(list) => {
+                self.sessions = list;
+                if self.sessions.is_empty() {
+                    self.activity.push(Activity {
+                        tick: self.tick,
+                        glyph: "✗",
+                        accent: Accent::Red,
+                        text: "aucune session à reprendre".into(),
+                    });
+                } else {
+                    self.picker = Some(Picker { kind: PickerKind::Resume, sel: 0 });
+                }
+            }
+            AcpEvent::ReplayDone => {
+                self.replaying = false;
+                self.prompt_in_flight = false;
+                if let Some(idx) = self.stream_idx.take() {
+                    self.msgs[idx].streaming = false;
+                }
+                for m in self.msgs.iter_mut() {
+                    m.streaming = false;
+                }
+                self.tool_idx = None;
+                self.follow = true;
+                self.scroll_back = 0;
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "⟲",
+                    accent: Accent::Aqua,
+                    text: format!("session #{} reprise", self.session),
                 });
             }
             AcpEvent::Error(e) => {
@@ -750,5 +1403,61 @@ pub fn truncate(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+
+/// Découpe une ligne écran par colonnes d'affichage : [from, to).
+fn slice_cols(row: &str, from: usize, to: Option<usize>) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in row.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        if col >= from && to.map(|t| col < t).unwrap_or(true) {
+            out.push(ch);
+        }
+        col += w;
+        if let Some(t) = to {
+            if col >= t {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn b64(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Copie dans le presse-papier système : OSC 52 (kitty, ghostty, wezterm, tmux…)
+/// + `wl-copy` en secours si dispo.
+pub fn copy_to_clipboard(text: &str) {
+    let seq = format!("\x1b]52;c;{}\x07", b64(text.as_bytes()));
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+    // secours Wayland : wl-copy lit stdin en arrière-plan
+    if let Ok(mut child) = std::process::Command::new("wl-copy")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        // ne pas attendre : wl-copy reste résident pour servir le clipboard
     }
 }

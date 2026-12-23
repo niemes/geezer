@@ -5,14 +5,33 @@
 //!   ← session/update (agent_message_chunk, agent_thought_chunk, tool_call,
 //!     tool_call_update, usage_update, available_commands_update, session_info_update)
 //!   ← session/request_permission (requête serveur → on répond optionId)
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
 use std::thread;
 
 use serde_json::{Value, json};
+
+#[derive(Clone, Default)]
+pub struct ConfigState {
+    pub mode_current: String,
+    pub modes: Vec<String>,
+    pub provider_current: String,
+    pub provider_options: Vec<(String, String)>,
+    pub model_current: String,
+    pub model_options: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct SessionEntry {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub updated: String,
+    pub messages: u64,
+}
 
 #[derive(Clone)]
 pub struct SessionInfo {
@@ -57,12 +76,20 @@ pub enum AcpEvent {
         options: Vec<(String, String, String)>,
     },
     Error(String),
+    UserText(String),
+    Config(ConfigState),
+    Sessions(Vec<SessionEntry>),
+    ReplayDone,
 }
 
 pub enum AcpCmd {
     Prompt(String),
     Permission { id: Value, option_id: String },
     Cancel,
+    ListSessions,
+    LoadSession { session_id: String, cwd: String },
+    SetMode(String),
+    SetConfig { config_id: String, value: String },
 }
 
 /// Lit provider + modèle depuis ~/.config/goose/config.yaml (fallback).
@@ -98,6 +125,18 @@ fn s(v: &Value, key: &str) -> String {
 fn parse_update(update: &Value, ev_tx: &Sender<AcpEvent>) {
     let kind = s(update, "sessionUpdate");
     match kind.as_str() {
+        "user_message_chunk" => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(|t| t.as_str())
+            {
+                let _ = ev_tx.send(AcpEvent::UserText(text.to_string()));
+            }
+        }
+        "config_option_update" => {
+            let _ = ev_tx.send(AcpEvent::Config(parse_config(update)));
+        }
         "agent_message_chunk" => {
             if let Some(text) = update
                 .get("content")
@@ -253,6 +292,82 @@ fn parse_session_new(result: &Value) -> SessionInfo {
     }
 }
 
+fn parse_config(v: &Value) -> ConfigState {
+    let mut cfg = ConfigState::default();
+    if let Some(modes) = v.get("modes") {
+        if let Some(cur) = modes.get("currentModeId").and_then(|x| x.as_str()) {
+            cfg.mode_current = cur.to_string();
+        }
+        if let Some(arr) = modes.get("availableModes").and_then(|x| x.as_array()) {
+            for m in arr {
+                let id = s(m, "id");
+                if !id.is_empty() {
+                    cfg.modes.push(id);
+                }
+            }
+        }
+    }
+    if let Some(opts) = v.get("configOptions").and_then(|x| x.as_array()) {
+        for o in opts {
+            let id = s(o, "id");
+            let cur = o
+                .get("currentValue")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut options: Vec<(String, String)> = Vec::new();
+            if let Some(arr) = o.get("options").and_then(|x| x.as_array()) {
+                for opt in arr {
+                    let value = s(opt, "value");
+                    let name = {
+                        let n = s(opt, "name");
+                        if n.is_empty() { value.clone() } else { n }
+                    };
+                    if !value.is_empty() {
+                        options.push((value, name));
+                    }
+                }
+            }
+            match id.as_str() {
+                "provider" => {
+                    cfg.provider_current = cur;
+                    cfg.provider_options = options;
+                }
+                "model" => {
+                    cfg.model_current = cur;
+                    cfg.model_options = options;
+                }
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+fn parse_sessions(result: &Value) -> Vec<SessionEntry> {
+    let mut out = Vec::new();
+    if let Some(arr) = result.get("sessions").and_then(|x| x.as_array()) {
+        for s_ in arr {
+            let id = s(s_, "sessionId");
+            if id.is_empty() {
+                continue;
+            }
+            let title = {
+                let t = s(s_, "title");
+                if t.is_empty() { "(sans titre)".to_string() } else { t }
+            };
+            out.push(SessionEntry {
+                id,
+                title,
+                cwd: s(s_, "cwd"),
+                updated: s(s_, "updatedAt"),
+                messages: s_.pointer("/_meta/messageCount").and_then(|x| x.as_u64()).unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
 /// Démarre `goose acp` et renvoie (commandes → serveur, événements ← serveur).
 pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<AcpCmd>();
@@ -278,11 +393,14 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
         let mut stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
         let session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        // id de requête → méthode (pour router les réponses)
+        let pending: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
 
         // --- reader : stdout -> AcpEvent ---
         {
             let ev_tx = ev_tx.clone();
             let session_id = Arc::clone(&session_id);
+            let pending = Arc::clone(&pending);
             thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines() {
@@ -332,31 +450,65 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
                     }
                     // réponse à une de nos requêtes
                     if let Some(id) = v.get("id") {
+                        let idn = id.as_u64().unwrap_or(0);
+                        let method = pending.lock().unwrap().remove(&idn).unwrap_or_default();
                         if let Some(err) = v.get("error") {
                             let _ = ev_tx.send(AcpEvent::Error(format!("ACP error: {err}")));
                             continue;
                         }
                         let Some(result) = v.get("result") else { continue };
-                        if result.get("sessionId").is_some() {
-                            let info = parse_session_new(result);
-                            *session_id.lock().unwrap() = Some(info.session_id.clone());
-                            let _ = ev_tx.send(AcpEvent::Ready(info));
-                        } else if let Some(stop) = result.get("stopReason").and_then(|x| x.as_str()) {
-                            let input = result
-                                .pointer("/usage/inputTokens")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0);
-                            let output = result
-                                .pointer("/usage/outputTokens")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0);
-                            let _ = ev_tx.send(AcpEvent::PromptDone {
-                                stop_reason: stop.to_string(),
-                                input,
-                                output,
-                            });
-                        } else if let Some(errors) = result.get("errors") {
-                            let _ = ev_tx.send(AcpEvent::Error(format!("ACP: {errors}")));
+                        match method.as_str() {
+                            "session/new" => {
+                                let info = parse_session_new(result);
+                                *session_id.lock().unwrap() = Some(info.session_id.clone());
+                                let _ = ev_tx.send(AcpEvent::Ready(info));
+                                let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
+                            }
+                            "session/load" => {
+                                let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
+                                let _ = ev_tx.send(AcpEvent::ReplayDone);
+                            }
+                            "session/list" => {
+                                let _ = ev_tx.send(AcpEvent::Sessions(parse_sessions(result)));
+                            }
+                            "session/set_config_option" => {
+                                let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
+                            }
+                            "session/prompt" => {
+                                let stop = result
+                                    .get("stopReason")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("end_turn");
+                                let input = result
+                                    .pointer("/usage/inputTokens")
+                                    .and_then(|x| x.as_u64())
+                                    .unwrap_or(0);
+                                let output = result
+                                    .pointer("/usage/outputTokens")
+                                    .and_then(|x| x.as_u64())
+                                    .unwrap_or(0);
+                                let _ = ev_tx.send(AcpEvent::PromptDone {
+                                    stop_reason: stop.to_string(),
+                                    input,
+                                    output,
+                                });
+                            }
+                            _ => {
+                                if result.get("sessionId").is_some() {
+                                    let info = parse_session_new(result);
+                                    *session_id.lock().unwrap() = Some(info.session_id.clone());
+                                    let _ = ev_tx.send(AcpEvent::Ready(info));
+                                    let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
+                                } else if let Some(stop) = result.get("stopReason").and_then(|x| x.as_str()) {
+                                    let _ = ev_tx.send(AcpEvent::PromptDone {
+                                        stop_reason: stop.to_string(),
+                                        input: 0,
+                                        output: 0,
+                                    });
+                                } else if let Some(errors) = result.get("errors") {
+                                    let _ = ev_tx.send(AcpEvent::Error(format!("ACP: {errors}")));
+                                }
+                            }
                         }
                         let _ = id;
                     }
@@ -389,12 +541,12 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
 
         // --- writer : AcpCmd -> stdin ---
         let mut next_id: u64 = 10;
-        let mut pending_prompts: VecDeque<u64> = VecDeque::new();
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 AcpCmd::Prompt(text) => {
                     let sid = session_id.lock().unwrap().clone();
                     let Some(sid) = sid else { continue };
+                    pending.lock().unwrap().insert(next_id, "session/prompt".into());
                     write_json(
                         &mut stdin,
                         &json!({
@@ -402,7 +554,52 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
                             "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}
                         }),
                     );
-                    pending_prompts.push_back(next_id);
+                    next_id += 1;
+                }
+                AcpCmd::ListSessions => {
+                    pending.lock().unwrap().insert(next_id, "session/list".into());
+                    write_json(
+                        &mut stdin,
+                        &json!({"jsonrpc": "2.0", "id": next_id, "method": "session/list", "params": {}}),
+                    );
+                    next_id += 1;
+                }
+                AcpCmd::LoadSession { session_id: sid_req, cwd } => {
+                    *session_id.lock().unwrap() = Some(sid_req.clone());
+                    pending.lock().unwrap().insert(next_id, "session/load".into());
+                    write_json(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0", "id": next_id, "method": "session/load",
+                            "params": {"sessionId": sid_req, "cwd": cwd, "mcpServers": []}
+                        }),
+                    );
+                    next_id += 1;
+                }
+                AcpCmd::SetMode(mode_id) => {
+                    let sid = session_id.lock().unwrap().clone();
+                    let Some(sid) = sid else { continue };
+                    pending.lock().unwrap().insert(next_id, "session/set_mode".into());
+                    write_json(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0", "id": next_id, "method": "session/set_mode",
+                            "params": {"sessionId": sid, "modeId": mode_id}
+                        }),
+                    );
+                    next_id += 1;
+                }
+                AcpCmd::SetConfig { config_id, value } => {
+                    let sid = session_id.lock().unwrap().clone();
+                    let Some(sid) = sid else { continue };
+                    pending.lock().unwrap().insert(next_id, "session/set_config_option".into());
+                    write_json(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0", "id": next_id, "method": "session/set_config_option",
+                            "params": {"sessionId": sid, "configId": config_id, "value": value}
+                        }),
+                    );
                     next_id += 1;
                 }
                 AcpCmd::Permission { id, option_id } => {

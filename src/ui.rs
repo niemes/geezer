@@ -627,20 +627,26 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         g.commit.clone()
     };
+    let mut diff_spans: Vec<Span<'static>> = vec![Span::styled(
+        format!("  ±{} fichier{}", g.changed, if g.changed > 1 { "s" } else { "" }),
+        dim(th.subtext1),
+    )];
+    if g.added > 0 {
+        diff_spans.push(Span::styled(format!(" · +{}", g.added), dim(th.green)));
+    }
+    if g.removed > 0 {
+        diff_spans.push(Span::styled(format!(" −{}", g.removed), dim(th.red)));
+    }
+    if g.changed == 0 {
+        diff_spans.push(Span::styled(" · propre", dim(th.green)));
+    }
     put(
         frame,
         vec![
             Line::from(g2),
-            Line::from(vec![
-                Span::styled(
-                    format!("  ±{} fichier{}", g.changed, if g.changed > 1 { "s" } else { "" }),
-                    dim(th.subtext1),
-                ),
-                Span::styled(format!(" · +{} ", g.added), dim(th.green)),
-                Span::styled(format!("−{}", g.removed), dim(th.red)),
-            ]),
+            Line::from(diff_spans),
             Line::from(Span::styled(
-                format!("  {}", fit(&commit, w.saturating_sub(2))),
+                format!("  {}", truncate(&commit, w.saturating_sub(2))),
                 dim(th.overlay0),
             )),
         ],

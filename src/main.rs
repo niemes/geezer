@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! geezer — custom goose TUI : UI hybride Claude Code × SuperSeedr (ANSI, suit le thème du terminal).
+//! geezer — custom goose TUI (ANSI, suit le thème du terminal).
 //!
 //! Modes :
 //!   geezer                                 -> TUI live sur le moteur goose embarqué (in-process)
@@ -80,7 +80,7 @@ fn main() -> io::Result<()> {
                 palette_name = args.get(i).cloned();
             }
             "--help" | "-h" => {
-                println!("geezer 0.1 — custom goose TUI (Claude Code × SuperSeedr)");
+                println!("geezer 0.1 — custom goose TUI");
                 println!(
                     "  geezer                                   TUI live — moteur goose embarqué v{} (in-process)",
                     acp::GOOSE_VERSION

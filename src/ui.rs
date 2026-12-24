@@ -740,8 +740,8 @@ fn fmt_tok(n: u64) -> String {
     }
 }
 
-/// Hélice d'ADN animée en braille (double brin + barreaux), façon `helix_exchange`
-/// de SuperSeedr. La vitesse de rotation suit le débit de tokens.
+/// Hélice d'ADN animée en braille (double brin + barreaux).
+/// La vitesse de rotation suit le débit de tokens.
 fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let border = th.border;

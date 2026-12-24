@@ -372,7 +372,7 @@ impl App {
         });
         self.msgs.push(Msg {
             role: Role::Assistant,
-            text: "## POC hybride — Claude Code × SuperSeedr\n\nJe remplace le REPL inline par un **TUI ratatui** plein écran :\n- transcript qui défile vers le haut, ancré en bas\n- sidebar session / contexte / extensions\n- cartouche header animé (gradient, pulse, sparkline)\n- input en bas + popup `/commandes`\n\nLe tout dans un seul binaire Rust (~30 fps).".into(),
+            text: "## geezer — custom goose TUI\n\nUn **TUI ratatui** plein écran pour goose :\n- transcript qui défile vers le haut, ancré en bas\n- sidebar session / processus / activité\n- cartouche header animé (gradient, pulse, sparkline)\n- input en bas + popup `/commandes`\n\nLe tout dans un seul binaire Rust (~30 fps).".into(),
             tool: None,
             streaming: false,
         });
@@ -839,7 +839,7 @@ impl App {
         }
     }
 
-    /// Maj+Tab : cycle auto → approve → smart_approve (comme Claude Code).
+    /// Maj+Tab : cycle auto → approve → smart_approve.
     pub fn cycle_mode(&mut self) {
         let list: Vec<String> = if self.modes.is_empty() {
             vec!["auto".into(), "approve".into(), "smart_approve".into()]

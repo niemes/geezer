@@ -2,7 +2,7 @@
 name = "geezer"
 version = "0.1.0"
 edition = "2024"
-description = "geezer - custom goose TUI (Claude Code x SuperSeedr), ANSI theme-aware"
+description = "geezer - custom goose TUI, ANSI theme-aware"
 
 [dependencies]
 ratatui = "0.30"

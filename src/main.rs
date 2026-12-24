@@ -495,7 +495,11 @@ fn handle_mouse(app: &mut App, m: crossterm::event::MouseEvent) {
         MouseEventKind::Down(MouseButton::Left) => {
             // clic sur une session dans la sidebar → changer de session
             // (clic sur l'en-tête / l'id de la session courante → picker des sessions)
-            if let Some(&(_, idx)) = app.sessions_hit.iter().find(|(y, _)| *y == m.row) {
+            if let Some(&(_, _, _, idx)) = app
+                .sessions_hit
+                .iter()
+                .find(|(y, x0, x1, _)| *y == m.row && m.column >= *x0 && m.column < *x1)
+            {
                 if idx == usize::MAX {
                     app.open_resume_picker();
                 } else {

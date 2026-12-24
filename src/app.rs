@@ -239,7 +239,8 @@ pub struct App {
     // navigation : sessions (sidebar) & processus (panneau droit)
     pub want_resume_picker: bool,
     pub pending_delete: Option<String>,
-    pub sessions_hit: Vec<(u16, usize)>,
+    /// Zones cliquables des lignes de session : (ligne, x début, x fin, index).
+    pub sessions_hit: Vec<(u16, u16, u16, usize)>,
     pub proc_hit: Vec<(u16, usize)>,
     /// Alt+B : sidebar droite masquée (la conversation occupe toute la largeur).
     pub sidebar_hidden: bool,

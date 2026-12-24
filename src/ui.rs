@@ -888,10 +888,32 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     ]));
     let room = (inner.height as usize).saturating_sub(lines.len());
     let sess = app.sidebar_sessions(room);
-    let mut hits: Vec<(u16, usize)> = Vec::new();
+    let mut hits: Vec<(u16, u16, u16, usize)> = Vec::new();
+    let hit_for = |lines: &[Line<'static>], idx: usize| -> (u16, u16, u16, usize) {
+        let line = lines.last().unwrap();
+        let tw: usize = line
+            .spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum::<usize>()
+            .min(w);
+        (
+            inner.y + lines.len() as u16 - 1,
+            inner.x,
+            inner.x + tw as u16,
+            idx,
+        )
+    };
     // clic sur le titre / l'id de la session courante → ouvre le picker des sessions
     for r in 0..lines.len().min(2) {
-        hits.push((inner.y + r as u16, usize::MAX));
+        let line = &lines[r];
+        let tw: usize = line
+            .spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum::<usize>()
+            .min(w);
+        hits.push((inner.y + r as u16, inner.x, inner.x + tw as u16, usize::MAX));
     }
     for (i, (is_cur, title, _id)) in sess.iter().enumerate() {
         if lines.len() >= inner.height as usize {
@@ -907,7 +929,7 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(marker.to_string(), style),
             Span::styled(fit(title, w.saturating_sub(4)), style),
         ]));
-        hits.push((inner.y + lines.len() as u16 - 1, i));
+        hits.push(hit_for(&lines, i));
     }
     app.sessions_hit = hits;
     frame.render_widget(Paragraph::new(lines), inner);

@@ -124,25 +124,27 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 
 ```
 ┌ transcript (flex) ───────────────────────────┬ sidebar droite (36)─┐
-│ messages user/assistant, markdown, code      │ header GEEZER       │
-│ boîtes d'outils encadrées                    │ modèle · statut     │
-│ auto-scroll « suivi » / position lignes      │ sparkline débit     │
-│                                              ├─────────────────────┤
+│ messages user/assistant, markdown, code      │ header GEEZER (v)   │
+│ boîtes d'outils encadrées                    │ statut + sparkline  │
+│ auto-scroll « suivi » / position lignes      ├─────────────────────┤
 │                                              │ ⚙ processus (x tuer)│
 │                                              ├─────────────────────┤
-│                                              │ activité (réduite)  │
+│                                              │ activité (max 5)    │
 │                                              ├─────────────────────┤
 │                                              │ hélice ADN · E/S    │
 │                                              ├─────────────────────┤
 │                                              │ SESSION             │
 │                                              │  titre, id, tours   │
-│                                              │  SESSIONS ▸ clic    │
+│                                              │  sessions ▸ clic    │
+│                                              ├─────────────────────┤
+│                                              │ MODÈLE              │
+│                                              │  modèle · provider  │
 │                                              └─────────────────────┤
 ├────────────────────────────────────────────────────────────────────┤
 │ ✎ MESSAGE  ⎇ GIT … (bordure haute de la boîte)                     │
-│ ❯ …curseur…                          ◆ modèle compact (bordure basse)│
+│ ❯ …curseur…                                                        │
 ├────────────────────────────────────────────────────────────────────┤
-│ footer : instruction contextuelle + session/provider/modèle        │
+│ footer : instruction contextuelle + session #id                    │
 └────────────────────────────────────────────────────────────────────┘
 ```
 

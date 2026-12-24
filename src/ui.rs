@@ -739,11 +739,6 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
             dim(th.subtext1),
         ),
     ]));
-    let mut sh = sec_spans(th, "SESSIONS ");
-    sh.push(Span::styled("Alt+←→ · clic", dim(th.overlay0)));
-    sh.push(Span::styled(" ⇆", dim(th.aqua)));
-    lines.push(Line::from(sh));
-
     let room = (inner.height as usize).saturating_sub(lines.len());
     let sess = app.sidebar_sessions(room);
     let mut hits: Vec<(u16, usize)> = Vec::new();
@@ -1149,6 +1144,35 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ◆ ", dim(th.aqua)),
+            Span::styled("MODÈLE", bold(th.text)),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let w = inner.width as usize;
+    let think = if app.thinking_enabled {
+        format!("think {}", fmt_tok(app.thinking_tokens))
+    } else {
+        "think off".to_string()
+    };
+    let lines = vec![
+        Line::from(Span::styled(truncate(&app.model, w.saturating_sub(1)), bold(th.yellow))),
+        Line::from(Span::styled(truncate(&app.provider, w.saturating_sub(1)), dim(th.subtext0))),
+        Line::from(vec![
+            Span::styled(truncate(&think, w.saturating_sub(1)), dim(th.subtext0)),
+            Span::styled("  ", Style::default()),
+            Span::styled(format!("{} {}", app.effort_label, app.mode), dim(th.subtext1)),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
     let border_col = if app.pending_permission().is_some() {
@@ -1160,7 +1184,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         th.border
     };
-    // Titre haut : « ✎ MESSAGE  ⎇ GIT … » ; bordure basse à droite : modèle compact.
+    // Titre haut : « ✎ MESSAGE  ⎇ GIT … ».
     let width = area.width as usize;
     let mut left = vec![
         Span::styled(" ✎ ", bold(th.aqua)),
@@ -1177,20 +1201,10 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     };
     left.extend(git);
 
-    let model = model_spans(app);
-    let right_cap = width.saturating_sub(4);
-    let right = if spans_width(&model) > right_cap {
-        clip_spans(model, right_cap, th)
-    } else {
-        model
-    };
-    let mut block = Block::bordered()
+    let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
         .title(Line::from(left));
-    if !right.is_empty() {
-        block = block.title_bottom(Line::from(right).right_aligned());
-    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1634,11 +1648,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let n_proc = app.running_tools().len().min(5) as u16;
     let proc_h = if n_proc == 0 { 3 } else { n_proc + 3 };
     let right = Layout::vertical([
-        Constraint::Length(11),
+        Constraint::Length(10),
         Constraint::Length(proc_h),
-        Constraint::Min(4),
+        Constraint::Max(5),
         Constraint::Length(7),
-        Constraint::Length(9),
+        Constraint::Min(8),
+        Constraint::Length(5),
     ])
     .split(cols[1]);
     draw_header(frame, right[0], app);
@@ -1646,6 +1661,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_activity(frame, right[2], app);
     draw_helix(frame, right[3], app);
     draw_session_panel(frame, right[4], app);
+    draw_model_panel(frame, right[5], app);
 
     // surbrillance de la sélection souris dans la conversation
     if let Some(sel) = app.sel {

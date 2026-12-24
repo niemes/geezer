@@ -66,6 +66,8 @@ pub struct ToolInfo {
     pub started_tick: u64,
     pub eta_ticks: u64,
     pub duration_ms: u64,
+    /// Modification de fichier (outils `write` / `edit`) : rendue en diff compact.
+    pub file: Option<crate::acp::FileChange>,
 }
 
 #[derive(Clone)]
@@ -462,6 +464,7 @@ impl App {
                 started_tick: 0,
                 eta_ticks: 12,
                 duration_ms: 430,
+                file: None,
             }),
             streaming: false,
         });
@@ -570,6 +573,7 @@ impl App {
                 started_tick: self.tick,
                 eta_ticks: 220,
                 duration_ms: 0,
+                file: None,
             }),
             streaming: false,
         });
@@ -1080,6 +1084,21 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    /// Chemin de fichier raccourci pour l'affichage : relatif au cwd de la
+    /// session affichée (sous-agent focalisé ou session principale), sinon `~/…`.
+    fn shorten_tool_path(&self, path: &str) -> String {
+        let cwd = match &self.subagent_focus {
+            Some(f) => self
+                .subagents
+                .iter()
+                .find(|a| a.id == f.id)
+                .map(|a| a.cwd.clone())
+                .unwrap_or_default(),
+            None => self.main_cwd(),
+        };
+        shorten_path(path, &cwd)
     }
 
     /// Working directory de la session principale.
@@ -2135,10 +2154,19 @@ impl App {
                     }
                 }
             }
-            AcpEvent::ToolCall { id, title, ext, tool, command } => {
+            AcpEvent::ToolCall { id, title, ext, tool, command, file } => {
                 if let Some(idx) = self.stream_idx.take() {
                     self.msgs[idx].streaming = false;
                 }
+                // write/edit : chemin relatif au cwd courant pour un rendu propre
+                let file = file.map(|mut f| {
+                    f.path = self.shorten_tool_path(&f.path);
+                    f
+                });
+                let args = match &file {
+                    Some(f) => f.path.clone(),
+                    None => command.unwrap_or_else(|| title.clone()),
+                };
                 self.msgs.push(Msg {
                     role: Role::Tool,
                     text: String::new(),
@@ -2146,12 +2174,13 @@ impl App {
                         id: id.clone(),
                         ext,
                         name: tool,
-                        args: command.unwrap_or_else(|| title.clone()),
+                        args,
                         output: Vec::new(),
                         status: ToolStatus::Running,
                         started_tick: self.tick,
                         eta_ticks: 0,
                         duration_ms: 0,
+                        file,
                     }),
                     streaming: false,
                 });
@@ -2625,6 +2654,28 @@ mod subagent_tests {
         assert!(app.queue.contains(&"hello sub".to_string()));
         assert!(app.msgs.is_empty(), "queued message is not shown twice");
     }
+}
+
+/// Raccourcit un chemin pour l'affichage : relatif à `cwd` s'il en fait
+/// partie, sinon relatif au home (`~/…`), sinon tel quel.
+pub fn shorten_path(path: &str, cwd: &str) -> String {
+    let p = path.trim_end_matches('/');
+    let c = cwd.trim_end_matches('/');
+    if !c.is_empty() {
+        if p == c {
+            return ".".to_string();
+        }
+        if let Some(rest) = p.strip_prefix(&format!("{c}/")) {
+            return rest.to_string();
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = home.trim_end_matches('/');
+        if let Some(rest) = p.strip_prefix(&format!("{h}/")) {
+            return format!("~/{rest}");
+        }
+    }
+    p.to_string()
 }
 
 pub fn truncate(s: &str, max: usize) -> String {

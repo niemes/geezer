@@ -59,6 +59,8 @@ pub enum AcpEvent {
         ext: String,
         tool: String,
         command: Option<String>,
+        /// present pour les outils `write` / `edit` (modification de fichier)
+        file: Option<FileChange>,
     },
     ToolUpdate {
         id: String,
@@ -156,6 +158,48 @@ fn s(v: &Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
+/// Modification de fichier produite par les outils `write` / `edit` du
+/// developer : goose envoie `path` + `content` (write) ou `path` +
+/// `before`/`after` (edit) dans `rawInput`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    /// bloc remplacé (`edit`) ; vide pour `write`
+    pub before: String,
+    /// nouveau contenu (`write`) ou bloc de remplacement (`edit`)
+    pub after: String,
+    /// true = écriture complète du fichier (`write`), false = édition ciblée
+    pub write: bool,
+}
+
+pub fn file_change_from_tool(tool: &str, raw: &Value) -> Option<FileChange> {
+    let obj = raw.as_object()?;
+    let base = tool.rsplit("__").next().unwrap_or(tool);
+    let path = obj.get("path")?.as_str()?.to_string();
+    match base {
+        "write" => {
+            let content = obj.get("content")?.as_str()?.to_string();
+            Some(FileChange {
+                path,
+                before: String::new(),
+                after: content,
+                write: true,
+            })
+        }
+        "edit" => {
+            let before = obj.get("before")?.as_str()?.to_string();
+            let after = obj.get("after")?.as_str()?.to_string();
+            Some(FileChange {
+                path,
+                before,
+                after,
+                write: false,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Transforme le `rawInput` d'un tool_call en texte lisible pour le transcript :
 /// - `{"command": "..."}` → la commande seule
 /// - `{"summary": "..."}` (final_output des sous-agents) → le résumé, sans JSON
@@ -242,13 +286,16 @@ fn parse_update(update: &Value, ev_tx: &Sender<AcpEvent>) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("call")
                 .to_string();
-            let command = update.get("rawInput").and_then(pretty_raw_input);
+            let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
+            let command = pretty_raw_input(raw_input);
+            let file = file_change_from_tool(&tool, raw_input);
             let _ = ev_tx.send(AcpEvent::ToolCall {
                 id,
                 title,
                 ext,
                 tool,
                 command,
+                file,
             });
         }
         "tool_call_update" => {
@@ -1166,5 +1213,35 @@ mod tests {
         );
         assert_eq!(pretty_raw_input(&json!(null)), None);
         assert_eq!(pretty_raw_input(&json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod file_change_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn write_and_edit_expose_a_file_change() {
+        let w = file_change_from_tool(
+            "write",
+            &json!({"path": "/p/src/a.rs", "content": "line1\nline2"}),
+        )
+        .unwrap();
+        assert!(w.write);
+        assert_eq!(w.path, "/p/src/a.rs");
+        assert_eq!(w.after, "line1\nline2");
+
+        let e = file_change_from_tool(
+            "developer__edit",
+            &json!({"path": "/p/src/a.rs", "before": "old", "after": "new"}),
+        )
+        .unwrap();
+        assert!(!e.write);
+        assert_eq!(e.before, "old");
+        assert_eq!(e.after, "new");
+
+        assert!(file_change_from_tool("shell", &json!({"command": "ls"})).is_none());
+        assert!(file_change_from_tool("edit", &json!({"path": "/p"})).is_none());
     }
 }

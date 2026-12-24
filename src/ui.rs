@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Sparkline};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::acp::FileChange;
 use crate::app::{
     Accent, App, DotStyle, Msg, PickerKind, ProcTarget, Role, SubAgentStatus, ToolInfo, ToolStatus,
     truncate,
@@ -275,6 +276,157 @@ fn box_row(mut spans: Vec<Span<'static>>, border: Color, w: usize, _th: &Theme) 
     Line::from(v)
 }
 
+/// Diff minimal entre deux blocs (`before` → `after`) : on retire le préfixe et
+/// le suffixe communs, le reste devient des lignes `-` (retirées) / `+`
+/// (ajoutées), encadrées d'au plus une ligne de contexte de chaque côté.
+/// Renvoie `(lignes, ajoutées, retirées)`.
+fn edit_diff_rows(before: &str, after: &str) -> (Vec<(char, String)>, usize, usize) {
+    let b: Vec<&str> = before.lines().collect();
+    let a: Vec<&str> = after.lines().collect();
+    let mut p = 0;
+    while p < b.len() && p < a.len() && b[p] == a[p] {
+        p += 1;
+    }
+    let mut s = 0;
+    while s < b.len() - p && s < a.len() - p && b[b.len() - 1 - s] == a[a.len() - 1 - s] {
+        s += 1;
+    }
+    let r0 = p;
+    let r1 = b.len() - s;
+    let a0 = p;
+    let a1 = a.len() - s;
+    let mut rows: Vec<(char, String)> = Vec::new();
+    if p > 0 {
+        rows.push((' ', b[p - 1].to_string()));
+    }
+    for l in &b[r0..r1] {
+        rows.push(('-', l.to_string()));
+    }
+    for l in &a[a0..a1] {
+        rows.push(('+', l.to_string()));
+    }
+    if s > 0 {
+        rows.push((' ', b[r1].to_string()));
+    }
+    (rows, a1 - a0, r1 - r0)
+}
+
+fn diff_row_spans(tag: char, text: &str, cw: usize, th: &Theme) -> Vec<Span<'static>> {
+    match tag {
+        '-' => vec![
+            Span::styled("  - ", dim(th.red)),
+            Span::styled(fit(text, cw.saturating_sub(4)), dim(th.red)),
+        ],
+        '+' => vec![
+            Span::styled("  + ", dim(th.green)),
+            Span::styled(fit(text, cw.saturating_sub(4)), dim(th.green)),
+        ],
+        _ => vec![
+            Span::styled("    ", Style::default()),
+            Span::styled(fit(text, cw.saturating_sub(4)), dim(th.overlay0)),
+        ],
+    }
+}
+
+fn diff_stat_spans(added: usize, removed: usize, th: &Theme) -> Vec<Span<'static>> {
+    let mut v = Vec::new();
+    if added > 0 {
+        v.push(Span::styled(format!("+{added}"), dim(th.green)));
+    }
+    if removed > 0 {
+        if !v.is_empty() {
+            v.push(Span::styled(" ", Style::default()));
+        }
+        v.push(Span::styled(format!("−{removed}"), dim(th.red)));
+    }
+    v
+}
+
+fn file_change_stats(f: &FileChange, th: &Theme) -> Vec<Span<'static>> {
+    if f.write {
+        diff_stat_spans(f.after.lines().count(), 0, th)
+    } else {
+        let (_, added, removed) = edit_diff_rows(&f.before, &f.after);
+        diff_stat_spans(added, removed, th)
+    }
+}
+
+/// Rendu d'un outil `write` / `edit` terminé : une ligne de tête façon Claude
+/// Code (`✓ edit · src/ui.rs · +22 −1 · 0.4s`) puis un mini-diff, au lieu du
+/// chemin + contenu brut de l'argument.
+fn file_tool_done_lines(
+    t: &ToolInfo,
+    f: &FileChange,
+    cw: usize,
+    th: &Theme,
+) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let (glyph, gcol) = match t.status {
+        ToolStatus::Error => ("✗", th.red),
+        _ => ("✓", th.green),
+    };
+    let verb = if f.write { "write" } else { "edit" };
+    let mut head: Vec<Span<'static>> = vec![
+        Span::styled(format!(" {glyph} "), dim(gcol)),
+        Span::styled(format!("{verb} · "), dim(th.subtext0)),
+        Span::styled(
+            truncate(&f.path, cw.saturating_sub(24)),
+            Style::default().fg(th.subtext1),
+        ),
+    ];
+    if t.status != ToolStatus::Error {
+        let stats = file_change_stats(f, th);
+        if !stats.is_empty() {
+            head.push(Span::styled(" · ", dim(th.overlay0)));
+            head.extend(stats);
+        }
+        if t.duration_ms > 0 {
+            head.push(Span::styled(
+                format!(" · {:.1}s", t.duration_ms as f32 / 1000.0),
+                dim(th.subtext1),
+            ));
+        }
+    }
+    out.push(Line::from(head));
+
+    if t.status == ToolStatus::Error {
+        // la raison de l'échec (ex. bloc `before` introuvable) est utile
+        for l in t.output.iter().take(3) {
+            for wl in wrap_text(l, cw, 1) {
+                out.push(Line::from(vec![
+                    Span::styled("   ", Style::default()),
+                    Span::styled(fit(&wl, cw), dim(th.red)),
+                ]));
+            }
+        }
+        return out;
+    }
+
+    if !f.write {
+        let (rows, _, _) = edit_diff_rows(&f.before, &f.after);
+        let max_rows = 4usize;
+        let hidden = rows.len().saturating_sub(max_rows);
+        for (tag, text) in rows.iter().take(max_rows) {
+            let mut spans = vec![Span::styled("  ", Style::default())];
+            spans.extend(diff_row_spans(*tag, text, cw, th));
+            out.push(Line::from(spans));
+        }
+        if hidden > 0 {
+            out.push(Line::from(vec![
+                Span::styled("   ", Style::default()),
+                Span::styled(
+                    format!(
+                        "… +{hidden} line{} · click or Ctrl+O to see all",
+                        if hidden > 1 { "s" } else { "" }
+                    ),
+                    dim(th.overlay0),
+                ),
+            ]));
+        }
+    }
+    out
+}
+
 fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'static>> {
     let w = width.max(36);
     let pending = app.tool_pending_permission(&t.id);
@@ -284,6 +436,9 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     // Outil terminé / en erreur : pas de cadre, lignes sobres.
     // Seul l'outil en cours (ou en attente de permission) garde une bordure.
     if !active {
+        if let Some(f) = &t.file {
+            return file_tool_done_lines(t, f, cw, th);
+        }
         let mut out: Vec<Line<'static>> = Vec::new();
         let (glyph, gcol, status_txt) = match t.status {
             ToolStatus::Error => ("✗", th.red, " · error".to_string()),
@@ -373,7 +528,14 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
         }
     };
 
-    let title = format!(" {} · {} ", t.ext, t.name);
+    let title = match &t.file {
+        Some(f) => format!(
+            " ✎ {} · {} ",
+            if f.write { "write" } else { "edit" },
+            truncate(&f.path, w.saturating_sub(28))
+        ),
+        None => format!(" {} · {} ", t.ext, t.name),
+    };
     let prefix = format!("╭─{title}");
     let suffix = format!(" {status_txt} ─╮");
     let fill = w.saturating_sub(
@@ -387,48 +549,82 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
         Span::styled(suffix, bold(border)),
     ]));
 
-    // commande / arguments (sur plusieurs lignes si nécessaire, max 3)
-    let cmd_lines = wrap_text(&format!("❯ {}", t.args), cw, 3);
-    for (i, cl) in cmd_lines.iter().enumerate() {
-        let prefix = if i == 0 { "" } else { "  " };
-        out.push(box_row(
-            vec![Span::styled(
-                fit(&format!("{prefix}{cl}"), cw),
-                dim(th.aqua),
-            )],
-            border,
-            w,
-            th,
-        ));
-    }
+    if let Some(f) = &t.file {
+        // write/edit en cours : le mini-diff (ou la taille écrite) tient lieu d'aperçu
+        if f.write {
+            let n = f.after.lines().count();
+            out.push(box_row(
+                vec![
+                    Span::styled("  + ", dim(th.green)),
+                    Span::styled(format!("{n} lines"), dim(th.green)),
+                ],
+                border,
+                w,
+                th,
+            ));
+        } else {
+            let (rows, _, _) = edit_diff_rows(&f.before, &f.after);
+            let max_rows = 4usize;
+            let hidden = rows.len().saturating_sub(max_rows);
+            for (tag, text) in rows.iter().take(max_rows) {
+                out.push(box_row(diff_row_spans(*tag, text, cw, th), border, w, th));
+            }
+            if hidden > 0 {
+                out.push(box_row(
+                    vec![Span::styled(
+                        format!("… +{} line{} · click or Ctrl+O to see all", hidden, if hidden > 1 { "s" } else { "" }),
+                        dim(th.overlay0),
+                    )],
+                    border,
+                    w,
+                    th,
+                ));
+            }
+        }
+    } else {
+        // commande / arguments (sur plusieurs lignes si nécessaire, max 3)
+        let cmd_lines = wrap_text(&format!("❯ {}", t.args), cw, 3);
+        for (i, cl) in cmd_lines.iter().enumerate() {
+            let prefix = if i == 0 { "" } else { "  " };
+            out.push(box_row(
+                vec![Span::styled(
+                    fit(&format!("{prefix}{cl}"), cw),
+                    dim(th.aqua),
+                )],
+                border,
+                w,
+                th,
+            ));
+        }
 
-    // sortie : aperçu (6 lignes max) ; le détail complet est dispo au clic / Ctrl+O
-    let max_preview = 6usize;
-    let wrapped_out: Vec<String> = t
-        .output
-        .iter()
-        .flat_map(|l| wrap_text(l, cw, usize::MAX))
-        .collect();
-    let hidden = wrapped_out.len().saturating_sub(max_preview);
-    let shown = &wrapped_out[hidden..];
-    for line in shown {
-        out.push(box_row(
-            vec![Span::styled(fit(line, cw), dim(th.subtext1))],
-            border,
-            w,
-            th,
-        ));
-    }
-    if hidden > 0 {
-        out.push(box_row(
-            vec![Span::styled(
-                format!("… +{} line{} · click or Ctrl+O to see all", hidden, if hidden > 1 { "s" } else { "" }),
-                dim(th.overlay0),
-            )],
-            border,
-            w,
-            th,
-        ));
+        // sortie : aperçu (6 lignes max) ; le détail complet est dispo au clic / Ctrl+O
+        let max_preview = 6usize;
+        let wrapped_out: Vec<String> = t
+            .output
+            .iter()
+            .flat_map(|l| wrap_text(l, cw, usize::MAX))
+            .collect();
+        let hidden = wrapped_out.len().saturating_sub(max_preview);
+        let shown = &wrapped_out[hidden..];
+        for line in shown {
+            out.push(box_row(
+                vec![Span::styled(fit(line, cw), dim(th.subtext1))],
+                border,
+                w,
+                th,
+            ));
+        }
+        if hidden > 0 {
+            out.push(box_row(
+                vec![Span::styled(
+                    format!("… +{} line{} · click or Ctrl+O to see all", hidden, if hidden > 1 { "s" } else { "" }),
+                    dim(th.overlay0),
+                )],
+                border,
+                w,
+                th,
+            ));
+        }
     }
 
     if pending {
@@ -1388,7 +1584,9 @@ fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
             (spinner(app.tick), th.yellow)
         };
         let elapsed = fmt_secs(app.tick.saturating_sub(t.started_tick));
-        let kind = if t.ext == "developer" && t.name == "shell" {
+        let kind = if let Some(f) = &t.file {
+            if f.write { "write" } else { "edit" }.to_string()
+        } else if t.ext == "developer" && t.name == "shell" {
             "shell".to_string()
         } else {
             format!("{}.{}", t.ext, t.name)
@@ -2036,12 +2234,37 @@ fn draw_tool_overlay(frame: &mut Frame, app: &App) {
     let cw = inner.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // commande complète
-    for (i, cl) in wrap_text(&format!("$ {}", t.args), cw, 6).iter().enumerate() {
-        lines.push(Line::from(vec![Span::styled(
-            if i == 0 { String::new() } else { String::new() },
-            Style::default(),
-        ), Span::styled(cl.clone(), bold(th.aqua))]));
+    // commande complète — ou diff complet pour write/edit
+    if let Some(f) = &t.file {
+        if f.write {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("✎ write · {}", f.path),
+                    bold(th.aqua),
+                ),
+                Span::styled(format!(" · {} lines", f.after.lines().count()), dim(th.subtext0)),
+            ]));
+        } else {
+            let (rows, _, _) = edit_diff_rows(&f.before, &f.after);
+            for (tag, text) in &rows {
+                for (i, wl) in wrap_text(text, cw.saturating_sub(2), usize::MAX).iter().enumerate() {
+                    let mark = if i == 0 { format!("{tag} ") } else { "  ".to_string() };
+                    let col = match tag {
+                        '-' => th.red,
+                        '+' => th.green,
+                        _ => th.overlay0,
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(mark, bold(col)),
+                        Span::styled(wl.clone(), dim(col)),
+                    ]));
+                }
+            }
+        }
+    } else {
+        for cl in wrap_text(&format!("$ {}", t.args), cw, 6).iter() {
+            lines.push(Line::from(Span::styled(cl.clone(), bold(th.aqua))));
+        }
     }
     lines.push(Line::from(Span::styled("─".repeat(cw), dim(th.overlay0))));
 
@@ -2741,6 +2964,7 @@ mod tests {
                     started_tick: 0,
                     eta_ticks: 0,
                     duration_ms: 0,
+                    file: None,
                 }),
                 streaming: false,
             },
@@ -2820,6 +3044,77 @@ mod tests {
         // ... et plus en bas à gauche du panneau de conversation
         let foot = &rows[input_row - 1];
         assert!(!foot.contains("lines"), "old bottom-left counter still rendered:\n{foot}");
+    }
+
+    #[test]
+    fn file_edits_render_as_compact_diff() {
+        let th = Theme::terminal();
+        let app = App::new(th, true, false, DotStyle::Mix);
+
+        let edit = ToolInfo {
+            id: "e1".into(),
+            ext: "developer".into(),
+            name: "edit".into(),
+            args: "src/ui.rs".into(),
+            output: vec!["Edited src/ui.rs (1 lines -> 2 lines)".into()],
+            status: ToolStatus::Done,
+            started_tick: 0,
+            eta_ticks: 0,
+            duration_ms: 420,
+            file: Some(FileChange {
+                path: "src/ui.rs".into(),
+                before: "old line".into(),
+                after: "new line 1\nnew line 2".into(),
+                write: false,
+            }),
+        };
+        let text: String = tool_box(&edit, 80, &app, &th)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|sp| sp.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("edit · src/ui.rs"), "verb+path missing:\n{text}");
+        assert!(text.contains("+2") && text.contains("−1"), "diff stats missing:\n{text}");
+        assert!(text.contains("- old line"), "removed line missing:\n{text}");
+        assert!(text.contains("+ new line 1"), "added line missing:\n{text}");
+        assert!(!text.contains("before:"), "raw args leaked:\n{text}");
+        assert!(!text.contains("Edited src/ui.rs"), "verbose output leaked:\n{text}");
+
+        let write = ToolInfo {
+            id: "w1".into(),
+            ext: "developer".into(),
+            name: "write".into(),
+            args: "src/new.rs".into(),
+            output: vec!["Created src/new.rs (3 lines)".into()],
+            status: ToolStatus::Done,
+            started_tick: 0,
+            eta_ticks: 0,
+            duration_ms: 90,
+            file: Some(FileChange {
+                path: "src/new.rs".into(),
+                before: String::new(),
+                after: "a\nb\nc".into(),
+                write: true,
+            }),
+        };
+        let text: String = tool_box(&write, 80, &app, &th)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|sp| sp.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("write · src/new.rs"), "write header missing:\n{text}");
+        assert!(text.contains("+3"), "write line count missing:\n{text}");
+        assert!(!text.contains("Created src/new.rs"), "verbose output leaked:\n{text}");
     }
 
     #[test]

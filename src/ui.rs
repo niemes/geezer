@@ -245,33 +245,41 @@ fn box_row(mut spans: Vec<Span<'static>>, border: Color, w: usize, _th: &Theme) 
 
 fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'static>> {
     let w = width.max(36);
-    let (border, status_txt) = match t.status {
-        ToolStatus::Running => {
-            let elapsed = app.tick.saturating_sub(t.started_tick);
-            let txt = if t.eta_ticks > 0 {
-                format!(
-                    "{} {} · {:.0}%",
-                    spinner(app.tick),
-                    fmt_secs(elapsed),
-                    (elapsed as f32 / t.eta_ticks as f32).min(0.995) * 100.0
+    let pending = app.tool_pending_permission(&t.id);
+    let (border, status_txt) = if pending {
+        (
+            theme::cycle(&[th.yellow, th.orange], app.tick, 10.0),
+            "⏸ permission".to_string(),
+        )
+    } else {
+        match t.status {
+            ToolStatus::Running => {
+                let elapsed = app.tick.saturating_sub(t.started_tick);
+                let txt = if t.eta_ticks > 0 {
+                    format!(
+                        "{} {} · {:.0}%",
+                        spinner(app.tick),
+                        fmt_secs(elapsed),
+                        (elapsed as f32 / t.eta_ticks as f32).min(0.995) * 100.0
+                    )
+                } else {
+                    format!("{} {} · en cours", spinner(app.tick), fmt_secs(elapsed))
+                };
+                (
+                    theme::cycle(&[th.yellow, th.orange], app.tick, 14.0),
+                    txt,
                 )
-            } else {
-                format!("{} {} · en cours", spinner(app.tick), fmt_secs(elapsed))
-            };
-            (
-                theme::cycle(&[th.yellow, th.orange], app.tick, 14.0),
-                txt,
-            )
+            }
+            ToolStatus::Done => (
+                th.green,
+                if t.duration_ms == 0 {
+                    "✓".to_string()
+                } else {
+                    format!("✓ {:.1}s", t.duration_ms as f32 / 1000.0)
+                },
+            ),
+            ToolStatus::Error => (th.red, "✗ erreur".to_string()),
         }
-        ToolStatus::Done => (
-            th.green,
-            if t.duration_ms == 0 {
-                "✓".to_string()
-            } else {
-                format!("✓ {:.1}s", t.duration_ms as f32 / 1000.0)
-            },
-        ),
-        ToolStatus::Error => (th.red, "✗ erreur".to_string()),
     };
 
     let title = format!(" {} · {} ", t.ext, t.name);
@@ -289,15 +297,31 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     ]));
 
     let cw = w.saturating_sub(4);
-    // ligne d'arguments
-    out.push(box_row(
-        vec![Span::styled(fit(&format!("❯ {}", t.args), cw), dim(th.orange))],
-        border,
-        w,
-        th,
-    ));
-    // sortie
-    for line in &t.output {
+    // commande / arguments (sur plusieurs lignes si nécessaire, max 3)
+    let cmd_lines = wrap_text(&format!("❯ {}", t.args), cw, 3);
+    for (i, cl) in cmd_lines.iter().enumerate() {
+        let prefix = if i == 0 { "" } else { "  " };
+        out.push(box_row(
+            vec![Span::styled(
+                fit(&format!("{prefix}{cl}"), cw),
+                dim(th.orange),
+            )],
+            border,
+            w,
+            th,
+        ));
+    }
+
+    // sortie : aperçu (6 lignes max) ; le détail complet est dispo au clic / Ctrl+O
+    let max_preview = 6usize;
+    let wrapped_out: Vec<String> = t
+        .output
+        .iter()
+        .flat_map(|l| wrap_text(l, cw, usize::MAX))
+        .collect();
+    let hidden = wrapped_out.len().saturating_sub(max_preview);
+    let shown = &wrapped_out[hidden..];
+    for line in shown {
         out.push(box_row(
             vec![Span::styled(fit(line, cw), dim(th.subtext1))],
             border,
@@ -305,8 +329,30 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
             th,
         ));
     }
-    // barre de progression si en cours (démo avec durée connue ; en réel : animation indéterminée)
-    if t.status == ToolStatus::Running {
+    if hidden > 0 {
+        out.push(box_row(
+            vec![Span::styled(
+                format!("… +{} ligne{} · clic ou Ctrl+O pour tout voir", hidden, if hidden > 1 { "s" } else { "" }),
+                dim(th.overlay0),
+            )],
+            border,
+            w,
+            th,
+        ));
+    }
+
+    if pending {
+        out.push(box_row(
+            vec![Span::styled(
+                "⏸ en attente de ton autorisation (y autoriser · a toujours · n refuser)",
+                Style::default().fg(th.on_accent).bg(th.yellow).add_modifier(Modifier::BOLD),
+            )],
+            border,
+            w,
+            th,
+        ));
+    } else if t.status == ToolStatus::Running {
+        // barre de progression si en cours (démo avec durée connue ; en réel : animation indéterminée)
         let elapsed = app.tick.saturating_sub(t.started_tick);
         let real = t.eta_ticks == 0;
         let ratio = if real {
@@ -340,30 +386,57 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     out
 }
 
-fn build_transcript(app: &App, width: usize) -> Vec<Line<'static>> {
+/// Découpe un texte en lignes de largeur `width` (au mot si possible), max `max_lines`.
+fn wrap_text(s: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for raw in s.split('\n') {
+        let line = Line::from(Span::raw(raw.to_string()));
+        let wrapped = wrap_lines(vec![line], width);
+        for l in wrapped {
+            let txt: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            out.push(txt);
+        }
+    }
+    if out.len() > max_lines {
+        let extra = out.len() - max_lines;
+        out.truncate(max_lines);
+        if let Some(last) = out.last_mut() {
+            *last = format!("{} …(+{extra})", fit(last, width.saturating_sub(10)));
+        }
+    }
+    out
+}
+
+fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
     let th = &app.theme;
     let base = Style::default().fg(th.text);
-    let mut out: Vec<Line<'static>> = Vec::new();
-    for m in &app.msgs {
+    let mut out: Vec<(usize, Line<'static>)> = Vec::new();
+    for (mi, m) in app.msgs.iter().enumerate() {
         match m.role {
             Role::System => {
-                out.push(Line::from(vec![
-                    Span::styled(" ◆ ", dim(th.aqua)),
-                    Span::styled(truncate(&m.text, width.saturating_sub(4)), dim(th.subtext0)),
-                ]));
+                out.push((
+                    mi,
+                    Line::from(vec![
+                        Span::styled(" ◆ ", dim(th.aqua)),
+                        Span::styled(truncate(&m.text, width.saturating_sub(4)), dim(th.subtext0)),
+                    ]),
+                ));
             }
             Role::User => {
-                out.push(Line::from(""));
+                out.push((mi, Line::from("")));
                 let mut spans = vec![Span::styled("❯ ", bold(th.orange))];
                 spans.extend(inline_spans(
                     &m.text,
                     th,
                     Style::default().fg(th.text).add_modifier(Modifier::BOLD),
                 ));
-                out.push(Line::from(spans));
+                out.push((mi, Line::from(spans)));
             }
             Role::Assistant => {
-                out.push(Line::from(""));
+                out.push((mi, Line::from("")));
                 let raw_lines: Vec<&str> = m.text.split('\n').collect();
                 let last_raw = raw_lines.len().saturating_sub(1);
                 let mut in_code = false;
@@ -395,18 +468,31 @@ fn build_transcript(app: &App, width: usize) -> Vec<Line<'static>> {
                         let cursor_col = if blink { th.yellow } else { th.orange };
                         line.spans.push(Span::styled("▌", dim(cursor_col)));
                     }
-                    out.push(line);
+                    out.push((mi, line));
                 }
                 if in_code {
-                    out.push(Line::from(Span::styled("  ╰─", dim(th.overlay0))));
+                    out.push((mi, Line::from(Span::styled("  ╰─", dim(th.overlay0)))));
                 }
             }
             Role::Tool => {
-                out.push(Line::from(""));
+                out.push((mi, Line::from("")));
                 if let Some(t) = &m.tool {
-                    out.extend(tool_box(t, width, app, th));
+                    for l in tool_box(t, width, app, th) {
+                        out.push((mi, l));
+                    }
                 }
             }
+        }
+    }
+    out
+}
+
+/// Variante de `wrap_lines` qui conserve le tag (index de message) de chaque ligne.
+fn wrap_tagged(items: Vec<(usize, Line<'static>)>, width: usize) -> Vec<(usize, Line<'static>)> {
+    let mut out: Vec<(usize, Line<'static>)> = Vec::new();
+    for (tag, line) in items {
+        for l in wrap_lines(vec![line], width) {
+            out.push((tag, l));
         }
     }
     out
@@ -837,8 +923,8 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines = wrap_lines(build_transcript(app, inner.width as usize), inner.width as usize);
-    let total = lines.len();
+    let tagged = wrap_tagged(build_transcript(app, inner.width as usize), inner.width as usize);
+    let total = tagged.len();
     let view = inner.height as usize;
     let max_off = total.saturating_sub(view);
     let off = if app.follow {
@@ -847,15 +933,19 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
         max_off.saturating_sub(app.scroll_back.min(max_off))
     };
 
-    // mémorise ce qui est visible (pour la sélection souris / copie)
+    // mémorise ce qui est visible (pour la sélection souris / clic sur un outil)
     app.chat_inner = inner;
     app.chat_view = (0..view)
-        .map(|i| match lines.get(off + i) {
-            Some(l) => l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>(),
+        .map(|i| match tagged.get(off + i) {
+            Some((_, l)) => l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>(),
             None => String::new(),
         })
         .collect();
+    app.chat_row_msg = (0..view)
+        .map(|i| tagged.get(off + i).map(|(tag, _)| *tag))
+        .collect();
 
+    let lines: Vec<Line<'static>> = tagged.into_iter().map(|(_, l)| l).collect();
     let paragraph = Paragraph::new(lines).scroll((off as u16, 0));
     frame.render_widget(paragraph, inner);
 
@@ -1057,7 +1147,7 @@ fn draw_throughput(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
-    let border_col = if app.pending_permission.is_some() {
+    let border_col = if app.pending_permission().is_some() {
         theme::cycle(&[th.yellow, th.orange], app.tick, 12.0)
     } else if app.input.starts_with('/') {
         th.yellow
@@ -1066,7 +1156,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         th.border
     };
-    let hint = if app.pending_permission.is_some() {
+    let hint = if app.pending_permission().is_some() {
         " y autoriser · a toujours · n refuser "
     } else if app.is_busy() {
         " Entrée mettre en file · PgUp/PgDn défiler · Ctrl+C annuler "
@@ -1205,57 +1295,198 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
 }
 
 fn draw_permission_box(frame: &mut Frame, input_area: Rect, app: &App) {
-    let Some(p) = &app.pending_permission else {
+    let Some(p) = app.pending_permission() else {
         return;
     };
     let th = &app.theme;
-    let area_w = frame.area().width;
-    let width = 72u16.min(area_w.saturating_sub(4));
-    let height = 5u16;
+    let area = frame.area();
+    let width = 86u16.min(area.width.saturating_sub(4));
+    let inner_w = width.saturating_sub(2) as usize;
+
+    // contenu : titre, commande (tronquée), options
+    let cmd_txt = p.command.as_deref().unwrap_or(p.title.as_str());
+    let cmd_lines = wrap_text(&format!("❯ {cmd_txt}"), inner_w.saturating_sub(2), 2);
+    let mut opt_spans: Vec<Span<'static>> = vec![];
+    let keys: Vec<(&str, &str)> = vec![
+        ("y", "autoriser une fois"),
+        ("a", "toujours autoriser"),
+        ("n", "refuser"),
+    ];
+    for (i, (k, lbl)) in keys.iter().enumerate() {
+        if i > 0 {
+            opt_spans.push(Span::styled("   ", Style::default()));
+        }
+        opt_spans.push(Span::styled(
+            format!("[{k}]"),
+            Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD),
+        ));
+        opt_spans.push(Span::styled(format!(" {lbl}"), dim(th.subtext0)));
+    }
+    let content_h = (cmd_lines.len() + 2) as u16; // titre+cmd + options
+    let height = content_h + 2;
     let x = input_area.x + 2;
-    let y = input_area.y.saturating_sub(height);
-    let popup = Rect { x, y: y.max(frame.area().y), width, height };
+    let y = input_area.y.saturating_sub(height).max(area.y);
+    let popup = Rect { x, y, width, height };
 
     frame.render_widget(Clear, popup);
     let border_col = theme::cycle(&[th.yellow, th.orange], app.tick, 12.0);
+    let badge = if app.pending_permissions.len() > 1 {
+        format!(" {} PERMISSIONS EN ATTENTE ", app.pending_permissions.len())
+    } else {
+        " PERMISSION DEMANDÉE ".to_string()
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
         .style(Style::default().bg(th.surface1))
         .title(Line::from(vec![
             Span::styled(" ✋ ", dim(th.yellow)),
-            Span::styled("PERMISSION DEMANDÉE", bold(th.text)),
-        ]));
+            Span::styled(badge, bold(th.text)),
+        ]))
+        .title(Line::from(Span::styled(" ✎ ", dim(th.overlay0))).right_aligned());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let title = truncate(&p.title, (inner.width as usize).saturating_sub(2));
-    let mut opts = String::new();
-    for (i, (_, name, kind)) in p.options.iter().enumerate() {
-        if i > 0 {
-            opts.push_str("  ");
-        }
-        let hay = kind.to_lowercase();
-        let key = if hay.contains("always") {
-            "a"
-        } else if hay.contains("allow") {
-            "y"
-        } else {
-            "n"
-        };
-        opts.push_str(&format!("[{key}] {name}"));
-    }
-    let lines = vec![
-        Line::from(vec![
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" ", Style::default()),
+        Span::styled(format!("outil : {}", truncate(&p.title, inner_w.saturating_sub(11))), dim(th.subtext0)),
+    ]));
+    for cl in &cmd_lines {
+        lines.push(Line::from(vec![
             Span::styled(" ", Style::default()),
-            Span::styled(format!("❯ {title}"), bold(th.text)),
-        ]),
-        Line::from(Span::styled(
-            format!(" {}", truncate(&opts, (inner.width as usize).saturating_sub(2))),
-            dim(th.subtext0),
-        )),
-    ];
+            Span::styled(truncate(cl, inner_w.saturating_sub(2)), bold(th.text)),
+        ]));
+    }
+    lines.push(Line::from({
+        let mut v = vec![Span::styled(" ", Style::default())];
+        v.extend(opt_spans);
+        v
+    }));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_tool_overlay(frame: &mut Frame, app: &App) {
+    let Some(tv) = &app.tool_view else { return };
+    let Some(t) = app.viewed_tool() else { return };
+    let th = &app.theme;
+    let screen = frame.area();
+    let width = (screen.width as f32 * 0.88) as u16;
+    let height = (screen.height as f32 * 0.86) as u16;
+    let width = width.max(40).min(screen.width.saturating_sub(2));
+    let height = height.max(8).min(screen.height.saturating_sub(2));
+    let x = screen.x + (screen.width - width) / 2;
+    let y = screen.y + (screen.height - height) / 2;
+    let area = Rect { x, y, width, height };
+    frame.render_widget(Clear, area);
+
+    let pending = app.tool_pending_permission(&t.id);
+    let status = if pending {
+        "⏸ en attente de permission".to_string()
+    } else {
+        match t.status {
+            ToolStatus::Running => format!(
+                "{} en cours · {}",
+                spinner(app.tick),
+                fmt_secs(app.tick.saturating_sub(t.started_tick))
+            ),
+            ToolStatus::Done => {
+                if t.duration_ms == 0 {
+                    "✓ terminé".to_string()
+                } else {
+                    format!("✓ terminé en {:.1}s", t.duration_ms as f32 / 1000.0)
+                }
+            }
+            ToolStatus::Error => "✗ erreur".to_string(),
+        }
+    };
+    let border = if pending {
+        theme::cycle(&[th.yellow, th.orange], app.tick, 10.0)
+    } else {
+        match t.status {
+            ToolStatus::Running => th.yellow,
+            ToolStatus::Done => th.green,
+            ToolStatus::Error => th.red,
+        }
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(border))
+        .style(Style::default().bg(th.surface1))
+        .title(Line::from(vec![
+            Span::styled(" ⛭ ", dim(border)),
+            Span::styled(format!("{}.{}", t.ext, t.name), bold(th.text)),
+            Span::styled(format!(" · {status}"), dim(th.subtext0)),
+        ]))
+        .title_bottom(
+            Line::from(Span::styled(
+                " ↑↓ / PgUp PgDn défiler · molette · Esc / clic ailleurs fermer ",
+                dim(th.overlay0),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let cw = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // commande complète
+    for (i, cl) in wrap_text(&format!("$ {}", t.args), cw, 6).iter().enumerate() {
+        lines.push(Line::from(vec![Span::styled(
+            if i == 0 { String::new() } else { String::new() },
+            Style::default(),
+        ), Span::styled(cl.clone(), bold(th.orange))]));
+    }
+    lines.push(Line::from(Span::styled("─".repeat(cw), dim(th.overlay0))));
+
+    let header_lines = lines.len();
+    // sortie complète
+    if t.output.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if pending {
+                "  ⏸ en attente de ton autorisation — réponds y / a / n"
+            } else if t.status == ToolStatus::Running {
+                "  (aucune sortie pour l'instant…)"
+            } else {
+                "  (aucune sortie)"
+            },
+            dim(th.subtext0),
+        )));
+    } else {
+        for out_line in &t.output {
+            for wl in wrap_text(out_line, cw, usize::MAX) {
+                lines.push(Line::from(Span::styled(wl, dim(th.subtext1))));
+            }
+        }
+    }
+
+    let view_h = (inner.height as usize).saturating_sub(header_lines);
+    let body_total = lines.len().saturating_sub(header_lines);
+    let max_scroll = body_total.saturating_sub(view_h);
+    let scroll = tv.scroll.min(max_scroll);
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(scroll)
+        .take(inner.height as usize)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+
+    // position dans la sortie
+    if body_total > view_h {
+        let pos = format!(" {}–{} / {} ", scroll + 1, (scroll + view_h).min(body_total), body_total);
+        let r = Rect {
+            x: area.x + 2,
+            y: area.y + area.height.saturating_sub(1),
+            width: (UnicodeWidthStr::width(pos.as_str()) as u16).min(area.width.saturating_sub(4)),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(pos, dim(th.overlay0))))
+                .style(Style::default().bg(th.surface1)),
+            r,
+        );
+    }
 }
 
 fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
@@ -1386,15 +1617,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let cursor = draw_input(frame, input_area, app);
     if app.picker.is_some() {
         draw_picker(frame, input_area, app);
-    } else if app.pending_permission.is_some() {
+    } else if app.pending_permission().is_some() {
         draw_permission_box(frame, input_area, app);
     } else if app.input.starts_with('/') {
         draw_slash_popup(frame, input_area, app);
     }
     draw_footer(frame, footer, app);
 
+    if app.tool_view.is_some() {
+        draw_tool_overlay(frame, app);
+    }
+
     if let Some((x, y)) = cursor {
-        if app.pending_permission.is_none() && app.picker.is_none() && !app.input.starts_with('/') {
+        if app.pending_permission().is_none()
+            && app.picker.is_none()
+            && app.tool_view.is_none()
+            && !app.input.starts_with('/')
+        {
             frame.set_cursor_position((x, y));
         }
     }

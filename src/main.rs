@@ -193,7 +193,7 @@ fn event_loop<B: Backend<Error = io::Error>>(
                         continue;
                     }
                     // réponse à une demande de permission
-                    if app.pending_permission.is_some() {
+                    if app.pending_permission().is_some() {
                         match key.code {
                             KeyCode::Char(c @ ('y' | 'a' | 'n')) => {
                                 app.answer_permission(c);
@@ -206,6 +206,26 @@ fn event_loop<B: Backend<Error = io::Error>>(
                             _ => {}
                         }
                     }
+                    // détail d'un outil ouvert ? (modal scrollable)
+                    if app.tool_view.is_some() {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Char('k') => app.scroll_tool_view(-1),
+                            KeyCode::Down | KeyCode::Char('j') => app.scroll_tool_view(1),
+                            KeyCode::PageUp | KeyCode::Char('b') => app.scroll_tool_view(-10),
+                            KeyCode::PageDown | KeyCode::Char(' ') => app.scroll_tool_view(10),
+                            KeyCode::Home | KeyCode::Char('g') => {
+                                if let Some(tv) = app.tool_view.as_mut() { tv.scroll = 0; }
+                            }
+                            KeyCode::End | KeyCode::Char('G') => app.scroll_tool_view(100000),
+                            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.close_tool_view(),
+                            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                app.close_tool_view()
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     // picker (sessions / modèles / providers) ouvert ?
                     if app.picker.is_some() {
                         let n = app.picker_items().len();
@@ -252,6 +272,9 @@ fn event_loop<B: Backend<Error = io::Error>>(
                         KeyCode::Char('y') if ctrl => {
                             app.copy_last_reply();
                         }
+                        KeyCode::Char('o') if ctrl => {
+                            app.open_last_tool();
+                        }
                         KeyCode::Char('a') if ctrl => app.input_home(),
                         KeyCode::Char('e') if ctrl => app.input_end(),
                         KeyCode::Char('u') if ctrl => app.input_kill_to_start(),
@@ -281,7 +304,7 @@ fn event_loop<B: Backend<Error = io::Error>>(
                         }
                         KeyCode::BackTab => app.cycle_mode(),
                         KeyCode::Esc => {
-                            if app.pending_permission.is_some() {
+                            if app.pending_permission().is_some() {
                                 app.answer_permission('n');
                             } else if app.sel.is_some() {
                                 app.sel = None;
@@ -380,6 +403,16 @@ fn prev_word_boundary(s: &str, at: usize) -> usize {
 }
 
 fn handle_mouse(app: &mut App, m: crossterm::event::MouseEvent) {
+    // overlay détail outil : molette = scroll, clic = fermer
+    if app.tool_view.is_some() {
+        match m.kind {
+            MouseEventKind::ScrollUp => app.scroll_tool_view(-3),
+            MouseEventKind::ScrollDown => app.scroll_tool_view(3),
+            MouseEventKind::Down(MouseButton::Left) => app.close_tool_view(),
+            _ => {}
+        }
+        return;
+    }
     match m.kind {
         MouseEventKind::ScrollUp => {
             app.follow = false;
@@ -399,6 +432,11 @@ fn handle_mouse(app: &mut App, m: crossterm::event::MouseEvent) {
                 && p.1 >= inner.y
                 && p.1 < inner.y + inner.height;
             if inside {
+                // clic sur une boîte d'outil → détail complet
+                if app.open_tool_at_row(m.row) {
+                    app.sel = None;
+                    return;
+                }
                 app.sel = Some(crate::app::Selection { anchor: p, cursor: p });
             } else {
                 app.sel = None;

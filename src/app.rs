@@ -54,6 +54,7 @@ pub enum ToolStatus {
 
 #[derive(Clone)]
 pub struct ToolInfo {
+    pub id: String,
     pub ext: String,
     pub name: String,
     pub args: String,
@@ -145,8 +146,15 @@ pub struct Picker {
 pub struct PendingPermission {
     pub id: Value,
     pub title: String,
+    pub tool_call_id: String,
+    pub command: Option<String>,
     /// (optionId, name, kind)
     pub options: Vec<(String, String, String)>,
+}
+
+pub struct ToolView {
+    pub msg_idx: usize,
+    pub scroll: usize,
 }
 
 pub struct App {
@@ -198,7 +206,9 @@ pub struct App {
     pub real: bool,
     pub prompt_in_flight: bool,
     pub acp_tx: Option<Sender<AcpCmd>>,
-    pub pending_permission: Option<PendingPermission>,
+    pub pending_permissions: VecDeque<PendingPermission>,
+    pub tool_view: Option<ToolView>,
+    pub chat_row_msg: Vec<Option<usize>>,
     pub tool_index: HashMap<String, usize>,
     pub recent: Vec<(u64, u64)>,
     pub commands: Vec<(String, String)>,
@@ -283,7 +293,9 @@ impl App {
             real: !demo,
             prompt_in_flight: false,
             acp_tx: None,
-            pending_permission: None,
+            pending_permissions: VecDeque::new(),
+            tool_view: None,
+            chat_row_msg: Vec::new(),
             tool_index: HashMap::new(),
             recent: Vec::new(),
             commands: Vec::new(),
@@ -341,6 +353,7 @@ impl App {
             role: Role::Tool,
             text: String::new(),
             tool: Some(ToolInfo {
+                id: "demo-1".into(),
                 ext: "developer".into(),
                 name: "shell".into(),
                 args: "$ ls -la ~/Projects/geezer".into(),
@@ -390,7 +403,7 @@ impl App {
 
     /// Phase courante de l'agent : "perm" | "tool" | "stream" | "thinking" | "idle".
     pub fn phase(&self) -> &'static str {
-        if self.pending_permission.is_some() {
+        if !self.pending_permissions.is_empty() {
             "perm"
         } else if self.tool_idx.is_some() {
             "tool"
@@ -438,6 +451,7 @@ impl App {
             role: Role::Tool,
             text: String::new(),
             tool: Some(ToolInfo {
+                id: "demo-shell".into(),
                 ext: "developer".into(),
                 name: "shell".into(),
                 args: "$ cargo build --release -p geezer".into(),
@@ -673,6 +687,7 @@ impl App {
             "/quit" | "/exit" | "/q" => return true,
             "/clear" => {
                 self.msgs.clear();
+                self.tool_view = None;
                 self.stream_idx = None;
                 self.tool_idx = None;
                 self.tool_index.clear();
@@ -741,7 +756,7 @@ impl App {
             "/help" => {
                 self.msgs.push(Msg {
                     role: Role::System,
-                    text: "Entrée envoyer · Maj+Entrée / Ctrl+J nouvelle ligne · Tab compléter une commande / · Flèches ↑↓ historique · PgUp/PgDn ou molette défiler · glisser-déposer souris pour sélectionner et copier · Ctrl+Y copier la dernière réponse · Ctrl+C annuler / quitter".into(),
+                    text: "Entrée envoyer · Maj+Entrée / Ctrl+J nouvelle ligne · Tab compléter une commande / · Flèches ↑↓ historique · Maj+Tab mode · PgUp/PgDn ou molette défiler · glisser souris pour sélectionner et copier · clic sur une boîte d'outil (ou Ctrl+O) = détail complet de la sortie, ↑↓ pour naviguer · Ctrl+Y copier la dernière réponse · Ctrl+C annuler / quitter".into(),
                     tool: None,
                     streaming: false,
                 });
@@ -864,6 +879,8 @@ impl App {
                     .unwrap_or_else(|| self.cwd.clone());
                 // reset transcript, la reprise va rejouer l'historique
                 self.msgs.clear();
+                self.tool_view = None;
+                self.pending_permissions.clear();
                 self.stream_idx = None;
                 self.tool_idx = None;
                 self.tool_index.clear();
@@ -1033,6 +1050,7 @@ impl App {
     }
 
     pub fn cancel_prompt(&mut self) {
+        self.deny_all_permissions();
         self.queue.clear();
         if let Some(tx) = &self.acp_tx {
             let _ = tx.send(AcpCmd::Cancel);
@@ -1045,9 +1063,9 @@ impl App {
         });
     }
 
-    /// Répond à une demande de permission (touche y / a / n).
+    /// Répond à la première demande de permission en attente (touche y / a / n).
     pub fn answer_permission(&mut self, key: char) {
-        let Some(p) = self.pending_permission.take() else {
+        let Some(p) = self.pending_permissions.pop_front() else {
             return;
         };
         let pick = p
@@ -1057,9 +1075,20 @@ impl App {
                 let hay = format!("{id} {name} {kind}").to_lowercase();
                 match key {
                     'y' => hay.contains("allow_once") || (hay.contains("allow") && !hay.contains("always")),
-                    'a' => hay.contains("always"),
-                    _ => hay.contains("reject") || hay.contains("deny"),
+                    'a' => hay.contains("always") && hay.contains("allow"),
+                    _ => hay.contains("reject_once") || (hay.contains("reject") && !hay.contains("always")),
                 }
+            })
+            .or_else(|| {
+                // fallback : y/a → premier allow, n → premier reject
+                p.options.iter().find(|(id, name, kind)| {
+                    let hay = format!("{id} {name} {kind}").to_lowercase();
+                    if key == 'n' {
+                        hay.contains("reject") || hay.contains("deny")
+                    } else {
+                        hay.contains("allow")
+                    }
+                })
             })
             .or_else(|| p.options.first())
             .cloned();
@@ -1077,6 +1106,89 @@ impl App {
                 text: format!("permission → {}", truncate(&name, 40)),
             });
         }
+        if !self.pending_permissions.is_empty() {
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "✋",
+                accent: Accent::Yellow,
+                text: format!("encore {} demande(s) de permission", self.pending_permissions.len()),
+            });
+        }
+    }
+
+    /// Refuse toutes les demandes de permission en attente.
+    pub fn deny_all_permissions(&mut self) {
+        while !self.pending_permissions.is_empty() {
+            self.answer_permission('n');
+        }
+    }
+
+    pub fn pending_permission(&self) -> Option<&PendingPermission> {
+        self.pending_permissions.front()
+    }
+
+    pub fn tool_pending_permission(&self, tool_id: &str) -> bool {
+        self.pending_permissions
+            .iter()
+            .any(|p| !p.tool_call_id.is_empty() && p.tool_call_id == tool_id)
+    }
+
+    // ------------------------------------------------------------------
+    // Détail d'un outil (navigation dans la sortie complète)
+    // ------------------------------------------------------------------
+
+    pub fn open_tool_view(&mut self, msg_idx: usize) {
+        if let Some(m) = self.msgs.get(msg_idx) {
+            if m.tool.is_some() {
+                self.tool_view = Some(ToolView { msg_idx, scroll: 0 });
+            }
+        }
+    }
+
+    pub fn open_last_tool(&mut self) {
+        if let Some(idx) = self
+            .msgs
+            .iter()
+            .rposition(|m| m.role == Role::Tool && m.tool.is_some())
+        {
+            self.open_tool_view(idx);
+        }
+    }
+
+    pub fn close_tool_view(&mut self) {
+        self.tool_view = None;
+    }
+
+    pub fn scroll_tool_view(&mut self, delta: i32) {
+        if let Some(tv) = self.tool_view.as_mut() {
+            if delta >= 0 {
+                tv.scroll = tv.scroll.saturating_add(delta as usize);
+            } else {
+                tv.scroll = tv.scroll.saturating_sub((-delta) as usize);
+            }
+        }
+    }
+
+    pub fn viewed_tool(&self) -> Option<&ToolInfo> {
+        let tv = self.tool_view.as_ref()?;
+        self.msgs.get(tv.msg_idx)?.tool.as_ref()
+    }
+
+    /// Ouvre le détail du tool affiché sur cette ligne du chat (clic souris).
+    pub fn open_tool_at_row(&mut self, row_y: u16) -> bool {
+        if row_y < self.chat_inner.y {
+            return false;
+        }
+        let r = (row_y - self.chat_inner.y) as usize;
+        if let Some(Some(idx)) = self.chat_row_msg.get(r).copied() {
+            if let Some(m) = self.msgs.get(idx) {
+                if m.tool.is_some() {
+                    self.open_tool_view(idx);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn handle_acp(&mut self, ev: AcpEvent) {
@@ -1123,7 +1235,7 @@ impl App {
                     }
                 }
             }
-            AcpEvent::ToolCall { id, title, ext, tool } => {
+            AcpEvent::ToolCall { id, title, ext, tool, command } => {
                 if let Some(idx) = self.stream_idx.take() {
                     self.msgs[idx].streaming = false;
                 }
@@ -1131,9 +1243,10 @@ impl App {
                     role: Role::Tool,
                     text: String::new(),
                     tool: Some(ToolInfo {
+                        id: id.clone(),
                         ext,
                         name: tool,
-                        args: title.clone(),
+                        args: command.unwrap_or_else(|| title.clone()),
                         output: Vec::new(),
                         status: ToolStatus::Running,
                         started_tick: self.tick,
@@ -1163,8 +1276,8 @@ impl App {
                                 if !output.is_empty() {
                                     t.output = output;
                                 }
-                                if t.output.len() > 4 {
-                                    let start = t.output.len() - 4;
+                                if t.output.len() > 1000 {
+                                    let start = t.output.len() - 1000;
                                     t.output = t.output[start..].to_vec();
                                 }
                                 t.status = ToolStatus::Done;
@@ -1183,8 +1296,8 @@ impl App {
                                 self.tool_idx = None;
                             }
                             _ => {
-                                if t.output.len() > 4 {
-                                    let start = t.output.len() - 4;
+                                if t.output.len() > 1000 {
+                                    let start = t.output.len() - 1000;
                                     t.output = t.output[start..].to_vec();
                                 }
                             }
@@ -1238,12 +1351,36 @@ impl App {
                     self.send_prompt_now(next);
                 }
             }
-            AcpEvent::Permission { id, title, options } => {
-                self.pending_permission = Some(PendingPermission {
+            AcpEvent::Permission {
+                id,
+                title,
+                tool_call_id,
+                command,
+                options,
+            } => {
+                let n = self.pending_permissions.len() + 1;
+                self.pending_permissions.push_back(PendingPermission {
                     id,
-                    title,
+                    title: title.clone(),
+                    tool_call_id,
+                    command,
                     options,
                 });
+                self.activity.push(Activity {
+                    tick: self.tick,
+                    glyph: "✋",
+                    accent: Accent::Yellow,
+                    text: format!(
+                        "permission demandée ({n} en attente) : {}",
+                        truncate(&title, 34)
+                    ),
+                });
+                // bip + reprend le suivi pour être sûr que l'utilisateur voie la demande
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x07");
+                let _ = out.flush();
+                self.follow = true;
+                self.scroll_back = 0;
             }
             AcpEvent::UserText(t) => {
                 if let Some(idx) = self.stream_idx.take() {

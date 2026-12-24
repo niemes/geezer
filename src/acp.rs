@@ -50,6 +50,7 @@ pub enum AcpEvent {
         title: String,
         ext: String,
         tool: String,
+        command: Option<String>,
     },
     ToolUpdate {
         id: String,
@@ -72,6 +73,9 @@ pub enum AcpEvent {
     Permission {
         id: Value,
         title: String,
+        tool_call_id: String,
+        /// commande / arguments complets si fournis par goose
+        command: Option<String>,
         /// (optionId, name, kind)
         options: Vec<(String, String, String)>,
     },
@@ -169,11 +173,25 @@ fn parse_update(update: &Value, ev_tx: &Sender<AcpEvent>) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("call")
                 .to_string();
+            let command = update
+                .pointer("/rawInput/command")
+                .and_then(|c| c.as_str())
+                .map(|c| c.to_string())
+                .or_else(|| {
+                    update.get("rawInput").and_then(|r| {
+                        if r.is_null() || r.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+                            None
+                        } else {
+                            Some(r.to_string())
+                        }
+                    })
+                });
             let _ = ev_tx.send(AcpEvent::ToolCall {
                 id,
                 title,
                 ext,
                 tool,
+                command,
             });
         }
         "tool_call_update" => {
@@ -426,6 +444,24 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
                                     .and_then(|t| t.as_str())
                                     .unwrap_or("outil")
                                     .to_string();
+                                let tool_call_id = v
+                                    .pointer("/params/toolCall/toolCallId")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let command = v
+                                    .pointer("/params/toolCall/rawInput/command")
+                                    .and_then(|c| c.as_str())
+                                    .map(|c| c.to_string())
+                                    .or_else(|| {
+                                        v.pointer("/params/toolCall/rawInput").and_then(|r| {
+                                            if r.is_null() {
+                                                None
+                                            } else {
+                                                Some(r.to_string())
+                                            }
+                                        })
+                                    });
                                 let mut options = Vec::new();
                                 if let Some(arr) =
                                     v.pointer("/params/options").and_then(|o| o.as_array())
@@ -441,6 +477,8 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
                                 let _ = ev_tx.send(AcpEvent::Permission {
                                     id: req_id,
                                     title,
+                                    tool_call_id,
+                                    command,
                                     options,
                                 });
                             }

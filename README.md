@@ -67,8 +67,14 @@ sparklines/charts en **braille** (petits points) + gauges et barres de chargemen
   (via `session/set_config_option`), mise à jour live du header.
 - **File d'attente** : si tu envoies un message pendant que goose travaille, il est mis en file
   et envoyé automatiquement à la fin du tour en cours.
-- **Permissions d'outils** (mode `approve` / `smart_approve`) : boîte au-dessus de l'input,
-  `y` autoriser une fois · `a` toujours · `n` refuser.
+- **Permissions d'outils** (mode `approve` / `smart_approve`) : boîte au-dessus de l'input
+  avec le nom de l'outil et la commande complète, `y` autoriser une fois · `a` toujours ·
+  `n` refuser. Plusieurs demandes simultanées (outils lancés en parallèle) sont mises
+  en file (`2 PERMISSIONS EN ATTENTE`), la boîte passe à la suivante après chaque réponse.
+- **Détail d'un outil** : clic sur une boîte d'outil dans le chat (ou `Ctrl+O` pour le
+  dernier) → overlay plein écran avec la commande complète et **toute la sortie**,
+  scrollable (`↑↓`, `PgUp/PgDn`, molette, `Home/End`), `Esc`/clic pour fermer.
+  La boîte inline montre les 6 dernières lignes + `… +N lignes · clic ou Ctrl+O`.
 - **`Ctrl+C`** : annule le tour en cours (`session/cancel`) ; au repos, quitte. `Esc` : ferme
   picker/popup, efface l'input, annule le tour, ou quitte.
 - **Markdown** : titres, gras, `code inline`, blocs de code ``` avec cadre, listes, séparateurs.

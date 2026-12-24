@@ -43,24 +43,37 @@ Run `GEEZER_EXTERNAL_GOOSE=1 geezer`.
 
 ## Install (the one-liner)
 
-You need [Rust](https://rustup.rs) (`cargo`), `git`, and an existing goose config.
-Then run:
+Paste this into a terminal on a fresh machine — it bootstraps everything:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/niemes/geezer/main/install.sh | bash
 ```
 
-That's it. The script clones the repo into `~/Projects/geezer`, builds the release binary, and
-symlinks it into `~/.local/bin/geezer`. The first build also compiles the goose engine, so expect
-it to take a few minutes; later rebuilds are quick.
+The script installs all prerequisites for you:
+
+1. missing system packages (`git`, `tar`, C compiler/toolchain) via `pacman`, `apt-get`, `dnf`,
+   `yum`, `zypper`, `apk` or `brew` (using `sudo` only if needed);
+2. [Rust](https://rustup.rs) via rustup (minimal profile, unattended) if `cargo` is missing;
+3. the source — `git clone` into `~/Projects/geezer` (or a tarball download if git is unavailable);
+4. the release binary — `cargo build --release --locked`, embedded goose engine included;
+5. the `geezer` command — symlinked into `~/.local/bin/geezer`, with that directory added to your
+   shell PATH if it wasn't already there.
+
+The first build compiles the goose engine too, so expect it to take a few minutes; later rebuilds
+are quick. Re-running the same one-liner updates an existing checkout and rebuilds.
+
+The one thing no installer can invent is your model provider credentials: if you already have
+`~/.config/goose/config.yaml` it is reused as-is; otherwise run `goose configure` once (or use
+`geezer --demo` to try the UI without a provider).
 
 The installer respects a few environment variables:
 
 | Variable | What it does | Default |
 |---|---|---|
-| `GEEZER_INSTALL_DIR` | where the checkout lives | `~/Projects/geezer` |
+| `GEEZER_INSTALL_DIR` | where the source lives | `~/Projects/geezer` |
 | `GEEZER_BIN_DIR` | where the symlink is created | `~/.local/bin` |
 | `GEEZER_REPO_URL` | git URL to clone | `https://github.com/niemes/geezer.git` |
+| `GEEZER_REF` | branch to clone / update | `main` |
 
 ### Install by hand
 
@@ -78,8 +91,11 @@ ln -sf ~/Projects/geezer/target/release/geezer ~/.local/bin/geezer
 
 ### Prerequisites (the fine print)
 
-- A **valid goose config** in `~/.config/goose/config.yaml` (provider + credentials). No config yet?
-  Run `goose configure` once, or try `geezer --demo` to explore the UI without a provider.
+- The one-liner above installs the toolchain itself (Rust, git, C compiler, build tools) — you don't
+  need anything preinstalled besides `curl` (and the ability to `sudo` if packages are missing).
+- A **valid goose config** in `~/.config/goose/config.yaml` (provider + credentials) to get real
+  answers. No config yet? Run `goose configure` once, or try `geezer --demo` to explore the UI
+  without a provider.
 - The `goose` binary on your PATH is **no longer needed** (only if you force `GEEZER_EXTERNAL_GOOSE=1`).
 - The **current working directory is the workspace**: `cd ~/Projects/my-project && geezer` makes
   goose work inside that folder. The GIT panel shows the real branch, dirty state, changed files,

@@ -44,14 +44,19 @@ if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! comm
   need+=("cc")
 fi
 
+if [ "${#need[@]}" -gt 0 ] && [ -z "$SUDO" ] && [ "$(id -u)" -ne 0 ]; then
+  # no root/sudo: only git is optional (tarball fallback); tar/cc are show-stoppers
+  for n in "${need[@]}"; do
+    case "$n" in
+      git) ;;
+      *) oops "missing $n and no root/sudo to install system packages. Install it manually or run as root." ;;
+    esac
+  done
+  need=()
+fi
+
 if [ "${#need[@]}" -gt 0 ]; then
   say "missing system tools: ${need[*]} — installing them"
-  if [ -z "$SUDO" ] && [ "$(id -u)" -ne 0 ]; then
-    # can't do package installs; only proceed if nothing critical (cc) is missing
-    for n in "${need[@]}"; do
-      [ "$n" = "cc" ] && oops "no C compiler and no sudo to install one. Run as root or install gcc/build-essential yourself."
-    done
-  fi
   pkgs=()
   if command -v pacman >/dev/null 2>&1; then
     for n in "${need[@]}"; do

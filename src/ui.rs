@@ -790,6 +790,7 @@ fn model_spans(app: &App) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(" ◆ ", dim(th.aqua)),
         Span::styled(app.model.clone(), bold(th.yellow)),
+        Span::styled(format!(" · {}", app.provider), dim(th.subtext0)),
         Span::styled(format!(" · {think}"), dim(th.subtext0)),
         Span::styled("  ", Style::default()),
     ];
@@ -1082,16 +1083,6 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(Paragraph::new(Line::from(spans)), r);
     }
 
-    // ligne modèle
-    let model_line = Line::from(vec![
-        Span::styled(fit(&app.model, 19), bold(th.yellow)),
-        Span::styled(format!(" · {}", fit(&app.provider, 12)), dim(th.subtext0)),
-    ]);
-    frame.render_widget(
-        Paragraph::new(model_line),
-        Rect { x: inner.x, y: inner.y + 4, width: inner.width, height: 1 },
-    );
-
     // ligne statut
     let status_col = if busy { th.yellow } else { th.subtext0 };
     let status_word = match app.phase() {
@@ -1117,16 +1108,16 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     ]);
     frame.render_widget(
         Paragraph::new(status_line),
-        Rect { x: inner.x, y: inner.y + 5, width: inner.width, height: 1 },
+        Rect { x: inner.x, y: inner.y + 4, width: inner.width, height: 1 },
     );
 
     // mini sparkline dans le header
-    if inner.height > 7 {
+    if inner.height > 6 {
         let spark_area = Rect {
             x: inner.x + 1,
-            y: inner.y + 6,
+            y: inner.y + 5,
             width: inner.width.saturating_sub(2),
-            height: inner.height.saturating_sub(6),
+            height: inner.height.saturating_sub(5),
         };
         draw_spark(frame, spark_area, &app.tok_hist, 80, th, app.style, th.surface1);
     }
@@ -1593,10 +1584,7 @@ fn contextual_hint(app: &App) -> &'static str {
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let right = format!(
-        " session #{} · {} · {} ",
-        fit(&app.session, 14), app.provider, app.model
-    );
+    let right = format!(" session #{} ", fit(&app.session, 14));
     let total = area.width as usize;
     let rw = UnicodeWidthStr::width(right.as_str());
     let max_left = total.saturating_sub(rw + 1);

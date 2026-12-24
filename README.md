@@ -30,9 +30,10 @@ sous-processus `goose acp`) : `GEEZER_EXTERNAL_GOOSE=1 geezer`.
 
 ## Fonctionnalités (POC)
 
+- écran d'accueil à l'ouverture (conversation vide) : logo ASCII oie à corne de licorne en dégradé multicolore façon carte GEEZER + message de bienvenue
 - hélice d'ADN animée en braille dans le bandeau bas (vitesse ∝ tok/s)
 - cartouche modèle : effort ▰▰▰▰▱, thinking tokens, provider
-- contexte (gauge + %), git réel (branche, dirty, ±fichiers, +/−, commit), mode d'approbation
+- contexte (gauge + %), git réel dans la ligne du bas (branche, dirty, ±fichiers, +/−, commit), mode d'approbation
 
 ![preview](preview.png)
 
@@ -76,7 +77,9 @@ sparklines/charts en **braille** (petits points) + gauges et barres de chargemen
   collage bracketed-paste · édition complète (`←→`, `Home/End`, `Ctrl+A/E/U/K/W`, `Alt+Retour`,
   `Suppr`) · `↑/↓` = historique des messages · `Ctrl+U` efface la ligne.
 - **Commandes slash** : taper `/` ouvre la popup (commandes goose + locales), `Tab` complète,
-  `↑↓` navigue. Locales : `/resume`, `/model`, `/provider`, `/clear`, `/copy`, `/help`, `/quit`.
+  `↑↓` navigue. Locales : `/resume`, `/model`, `/provider`, `/clear`, `/new`, `/copy`, `/shortcut`, `/help`, `/quit`.
+  `/new` démarre une nouvelle session goose et réaffiche l'écran d'accueil.
+  `/shortcut` affiche la liste des raccourcis clavier dans la conversation.
 - **`Maj+Tab`** : cycle le mode d'approbation goose (`auto → approve → smart_approve`),
   affiché dans le panneau MODÈLE (MODE).
 - **`/resume`** : picker des sessions goose précédentes (titre, id, nb messages, date, cwd) ;
@@ -94,10 +97,13 @@ sparklines/charts en **braille** (petits points) + gauges et barres de chargemen
   scrollable (`↑↓`, `PgUp/PgDn`, molette, `Home/End`), `Esc`/clic pour fermer.
   La boîte inline montre les 6 dernières lignes + `… +N lignes · clic ou Ctrl+O`.
 - **Sessions** : panneau `SESSION` en bas à gauche (sessions récentes, cliquables) +
-  `Alt+←` / `Alt+→` (input vide) pour passer d'une session à l'autre sans quitter ;
+  `Alt+↑` / `Alt+↓` (toujours actif) ou `Alt+←` / `Alt+→` (input vide) pour passer d'une session à l'autre sans quitter ;
   la session courante est marquée `▸` et son historique est rejoué. Dans le picker `/resume`,
   `d`/`Suppr` supprime la session sélectionnée.
-- **Processus en cours** : panneau `⚙ PROCESSUS` (colonne droite) liste les shells et
+- **Sidebar** : `Alt+B` masque / affiche la colonne droite (la conversation prend alors
+  toute la largeur).
+- **Processus en cours** : panneau `⚙ PROCESSUS` (colonne droite, hauteur fixe de 5 lignes
+  pour que la sidebar ne bouge pas quand un shell démarre ou finit) liste les shells et
   sous-agents en cours (spinner, chrono, type · commande). Clic sur une ligne ou `Ctrl+O`
   pour ouvrir le détail. `x` tue le shell/outil affiché (SIGTERM puis SIGKILL sur les
   descendants de `goose acp`, ou `session/cancel` pour un sous-agent qui tourne en interne),
@@ -141,10 +147,10 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 │                                              │  modèle · provider  │
 │                                              └─────────────────────┤
 ├────────────────────────────────────────────────────────────────────┤
-│ ✎ MESSAGE  ⎇ GIT … (bordure haute de la boîte)                     │
+│ ✎ MESSAGE                                                          │
 │ ❯ …curseur…                                                        │
 ├────────────────────────────────────────────────────────────────────┤
-│ footer : instruction contextuelle + session #id                    │
+│ footer : ⎇ GIT (branche, ±fichiers, commit) + session #id          │
 └────────────────────────────────────────────────────────────────────┘
 ```
 

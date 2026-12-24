@@ -99,6 +99,7 @@ pub enum AcpCmd {
     Prompt(String),
     Permission { id: Value, option_id: String },
     Cancel,
+    NewSession,
     ListSessions,
     LoadSession { session_id: String, cwd: String },
     SetMode(String),
@@ -763,6 +764,23 @@ fn protocol_loop(
                     &json!({
                         "jsonrpc": "2.0", "id": next_id, "method": "session/prompt",
                         "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}
+                    }),
+                );
+                next_id += 1;
+            }
+            AcpCmd::NewSession => {
+                pending.lock().unwrap().insert(
+                    next_id,
+                    PendingReq {
+                        method: "session/new".into(),
+                        ..Default::default()
+                    },
+                );
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "id": next_id, "method": "session/new",
+                        "params": {"cwd": cwd, "mcpServers": []}
                     }),
                 );
                 next_id += 1;

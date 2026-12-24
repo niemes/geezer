@@ -41,6 +41,7 @@ fn main() -> io::Result<()> {
     let mut style = DotStyle::Mix;
     let mut palette_name: Option<String> = None;
     let mut demo = false;
+    let mut welcome = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -71,6 +72,9 @@ fn main() -> io::Result<()> {
             "--demo" => {
                 demo = true;
             }
+            "--welcome" => {
+                welcome = true;
+            }
             "--palette" => {
                 i += 1;
                 palette_name = args.get(i).cloned();
@@ -84,6 +88,7 @@ fn main() -> io::Result<()> {
                 println!("                                           GEEZER_EXTERNAL_GOOSE=1 = sous-processus `goose acp`");
                 println!("  geezer --demo                            TUI live en mode démo");
                 println!("  geezer --snapshot out.svg [--tick N]     rendu headless en SVG");
+                println!("  geezer --snapshot out.svg --welcome      rendu headless de l'écran d'accueil");
                 println!("  options: --cols 140 --rows 42");
                 println!("           --style mix|blocks|braille|stipple|density");
                 println!("               mix (défaut) = charts en braille + gauges/loadings en densité");
@@ -97,7 +102,7 @@ fn main() -> io::Result<()> {
     }
 
     if let Some(path) = snapshot_path {
-        return run_snapshot(&path, tick, cols, rows, style, palette_name);
+        return run_snapshot(&path, tick, cols, rows, style, palette_name, welcome);
     }
     run_live(style, demo)
 }
@@ -109,10 +114,16 @@ fn run_snapshot(
     rows: u16,
     style: DotStyle,
     palette_name: Option<String>,
+    welcome: bool,
 ) -> io::Result<()> {
     let pal = Palette::load(palette_name.as_deref());
     let th = Theme::terminal();
-    let mut app = App::new(th, true, false, style);
+    // --welcome : conversation vide → écran d'accueil (logo oie + corne)
+    let mut app = if welcome {
+        App::new(th, false, false, style)
+    } else {
+        App::new(th, true, false, style)
+    };
     for _ in 0..tick {
         app.advance();
     }
@@ -317,6 +328,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 return true;
             }
         }
+        KeyCode::Char('b') if alt => app.sidebar_hidden = !app.sidebar_hidden,
         KeyCode::Char('x') if ctrl => app.stop_everything(),
         KeyCode::Char('y') if ctrl => app.copy_last_reply(),
         KeyCode::Char('o') if ctrl => app.open_last_tool(),
@@ -373,7 +385,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         KeyCode::Up => {
-            if slash_open {
+            // Alt+↑/↓ change de session même avec du texte dans l'input
+            // (contrairement à Alt+←/→ qui reste la navigation par mot).
+            if alt {
+                app.cycle_session(-1);
+            } else if slash_open {
                 let m = app.slash_matches();
                 if !m.is_empty() {
                     app.slash_sel = (app.slash_sel + m.len() - 1) % m.len();
@@ -383,7 +399,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         KeyCode::Down => {
-            if slash_open {
+            if alt {
+                app.cycle_session(1);
+            } else if slash_open {
                 let m = app.slash_matches();
                 if !m.is_empty() {
                     app.slash_sel = (app.slash_sel + 1) % m.len();

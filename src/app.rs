@@ -14,6 +14,9 @@ use crate::acp::{self, AcpCmd, AcpEvent, ConfigState, SessionEntry};
 use crate::git::{self, GitInfo};
 use crate::theme::Theme;
 
+/// Liste des raccourcis clavier (affichée par `/shortcut` et `/help`).
+const SHORTCUTS_HELP: &str = "Entrée envoyer · Maj+Entrée/Ctrl+J nouvelle ligne · Tab compléter / · ↑↓ historique · Maj+Tab mode · Alt+↑↓ ou Alt+←→ changer de session (ou clic dans SESSIONS) · Alt+B masquer/afficher la sidebar · PgUp/PgDn ou molette défiler · glisser souris = sélectionner/copier · clic boîte d'outil ou Ctrl+O = détail complet (↑↓ défiler, x tuer l'outil, s arrêter le tour) · panneau PROCESSUS = shells/sous-agents en cours (clic = détail) · Ctrl+X stop · Ctrl+Y copier la réponse · Ctrl+C annuler / quitter";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DotStyle {
     /// Défaut : charts (sparklines) en braille + gauges/loadings en densité.
@@ -238,6 +241,8 @@ pub struct App {
     pub pending_delete: Option<String>,
     pub sessions_hit: Vec<(u16, usize)>,
     pub proc_hit: Vec<(u16, usize)>,
+    /// Alt+B : sidebar droite masquée (la conversation occupe toute la largeur).
+    pub sidebar_hidden: bool,
 }
 
 impl App {
@@ -330,6 +335,7 @@ impl App {
             pending_delete: None,
             sessions_hit: Vec::new(),
             proc_hit: Vec::new(),
+            sidebar_hidden: false,
         };
         if demo {
             app.seed_transcript();
@@ -678,7 +684,9 @@ impl App {
             ("/model", "Changer de modèle"),
             ("/provider", "Changer de provider"),
             ("/clear", "Effacer la conversation"),
+            ("/new", "Nouvelle session (écran d'accueil)"),
             ("/copy", "Copier la dernière réponse dans le presse-papier"),
+            ("/shortcut", "Afficher les raccourcis clavier"),
             ("/help", "Aide et raccourcis"),
             ("/quit", "Quitter geezer"),
         ];
@@ -725,6 +733,10 @@ impl App {
                 self.copy_last_reply();
                 return false;
             }
+            "/new" => {
+                self.new_session();
+                return false;
+            }
             "/resume" | "/sessions" => {
                 if self.real {
                     self.request_sessions(true);
@@ -767,10 +779,10 @@ impl App {
                 }
                 return false;
             }
-            "/help" => {
+            "/shortcut" | "/help" => {
                 self.msgs.push(Msg {
                     role: Role::System,
-                    text: "Entrée envoyer · Maj+Entrée/Ctrl+J nouvelle ligne · Tab compléter / · ↑↓ historique · Maj+Tab mode · Alt+←→ changer de session (ou clic dans SESSIONS) · PgUp/PgDn ou molette défiler · glisser souris = sélectionner/copier · clic boîte d'outil ou Ctrl+O = détail complet (↑↓ défiler, x tuer l'outil, s arrêter le tour) · panneau PROCESSUS = shells/sous-agents en cours (clic = détail) · Ctrl+X stop · Ctrl+Y copier la réponse · Ctrl+C annuler / quitter".into(),
+                    text: SHORTCUTS_HELP.into(),
                     tool: None,
                     streaming: false,
                 });
@@ -848,6 +860,51 @@ impl App {
             glyph: "⇥",
             accent: Accent::Aqua,
             text: format!("mode → {next}"),
+        });
+    }
+
+    /// `/new` : abandonne la session courante et repart sur une session vierge
+    /// (l'écran d'accueil est réaffiché tant que la conversation est vide).
+    pub fn new_session(&mut self) {
+        let was_busy = self.is_busy() || !self.pending_permissions.is_empty();
+        if was_busy {
+            self.deny_all_permissions();
+            self.queue.clear();
+            if let Some(tx) = &self.acp_tx {
+                let _ = tx.send(AcpCmd::Cancel);
+            }
+        }
+        self.msgs.clear();
+        self.tool_view = None;
+        self.pending_permissions.clear();
+        self.stream_idx = None;
+        self.tool_idx = None;
+        self.tool_index.clear();
+        self.queue.clear();
+        self.prompt_in_flight = false;
+        self.replaying = false;
+        self.session_before_load = None;
+        self.session_title.clear();
+        self.session = "…".into();
+        self.turns = 0;
+        self.thinking_tokens = 0;
+        self.sel = None;
+        self.follow = true;
+        self.scroll_back = 0;
+        if self.real {
+            if let Some(tx) = &self.acp_tx {
+                let _ = tx.send(AcpCmd::NewSession);
+            }
+        }
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "✦",
+            accent: Accent::Aqua,
+            text: if was_busy {
+                "tour annulé — nouvelle session".into()
+            } else {
+                "nouvelle session".into()
+            },
         });
     }
 
@@ -986,7 +1043,7 @@ impl App {
         });
     }
 
-    /// Alt+←/→ : session précédente / suivante, dans l'ordre exact de la sidebar.
+    /// Alt+↑/↓ ou Alt+←/→ : session précédente / suivante, dans l'ordre exact de la sidebar.
     pub fn cycle_session(&mut self, delta: i32) {
         let list = self.sidebar_sessions(self.sessions.len().saturating_add(1));
         if list.is_empty() {

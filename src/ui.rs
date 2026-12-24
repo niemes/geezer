@@ -11,6 +11,35 @@ use crate::theme::Theme;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// Logo ASCII de l'écran d'accueil : oie à corne de licorne (48 × 24,
+/// demi-blocs), silhouette fidèle au logo, colorisée en dégradé ANSI.
+const WELCOME_LOGO: [&str; 24] = [
+    "  █▄",
+    " ████▄",
+    " ██████▄",
+    "  ▀██████▄                            ▄▄██",
+    "███▄███████▄▄                      ▄████▀",
+    "██████████████▄                  ▄██████",
+    "▀▀▀██████████████▄              ██████▀",
+    " ▄▄▄▄██████████████           ▄█████▀",
+    " ▀██████████████████▄      ▄▄████▀",
+    "  ███████████████████▄   ▄█████▀",
+    "     ▄▄███████████████████████",
+    "    ▀███████████████████████▀",
+    "      ▀██████▀▀▄████████████",
+    "        ▀██▀ ▄███████████████▄▄",
+    "           ▄████████████████████▄▄",
+    "         ▄█████████████████████████▄",
+    "        ████████████████████████████▄",
+    "       ███████████████████████████████",
+    "      █████████████████████████████████▄",
+    "     ▄██████████▀   ▀████████████████████▄",
+    "    ▄███████▀▀        ▀████▀███████████████▄",
+    "    ███▀▀               ▀█▀ █████▀███████████▄",
+    "                            █████ ▀████▄▀██████▄",
+    "                               ▀▀  █████  ▀▀▀▀",
+];
+
 const SLASH_SUGGESTIONS: [(&str, &str); 6] = [
     ("/help", "Afficher l'aide"),
     ("/mode", "Mode d'approbation des tools"),
@@ -468,6 +497,124 @@ fn wrap_text(s: &str, width: usize, max_lines: usize) -> Vec<String> {
     out
 }
 
+/// Texte coloré en dégradé, un pas de palette par colonne (même principe que
+/// le logo de la carte GEEZER). Les espaces restent neutres.
+fn gradient_spans(text: &str, th: &Theme, t0: f32, step: f32, strong: bool) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut col = 0usize;
+    for ch in text.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(1);
+        if ch == ' ' {
+            spans.push(Span::raw(" ".repeat(cw)));
+        } else {
+            let mut st = Style::default().fg(th.scale_at(t0 + col as f32 * step));
+            if strong {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            spans.push(Span::styled(ch.to_string(), st));
+        }
+        col += cw;
+    }
+    spans
+}
+
+/// Ligne centrée horizontalement dans `width`.
+fn centered_line(spans: Vec<Span<'static>>, text_w: usize, width: usize) -> Line<'static> {
+    let pad = width.saturating_sub(text_w) / 2;
+    let mut out: Vec<Span<'static>> = Vec::new();
+    if pad > 0 {
+        out.push(Span::raw(" ".repeat(pad)));
+    }
+    out.extend(spans);
+    Line::from(out)
+}
+
+/// Écran d'accueil : logo ASCII (oie à corne de licorne) en dégradé animé,
+/// puis le message de bienvenue. Affiché tant que la conversation est vide.
+fn welcome_lines(th: &Theme, width: usize, height: usize) -> Vec<Line<'static>> {
+    let logo_w = WELCOME_LOGO
+        .iter()
+        .map(|l| UnicodeWidthStr::width(*l))
+        .max()
+        .unwrap_or(0);
+    let logo_h = WELCOME_LOGO.len();
+
+    let title = "Bienvenue dans Geezer";
+    let hint1 = "tape un message pour commencer";
+    let hint2 = "/ commandes · ↑↓ historique · Ctrl+C quitter";
+    let engine = if crate::acp::embedded() {
+        "moteur goose embarqué"
+    } else {
+        "moteur goose externe"
+    };
+    let version = format!(
+        "v{} · {} v{}",
+        env!("CARGO_PKG_VERSION"),
+        engine,
+        crate::acp::GOOSE_VERSION
+    );
+
+    let show_version = height >= 6;
+    let text_h = 3 + usize::from(show_version);
+    // le logo n'est affiché que s'il tient entièrement (sinon : texte seul)
+    let use_logo = width >= logo_w && height >= logo_h + 1 + text_h;
+    let content_h = if use_logo { logo_h + 1 + text_h } else { text_h };
+    let top = height.saturating_sub(content_h) / 2;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for _ in 0..top {
+        lines.push(Line::from(""));
+    }
+
+    if use_logo {
+        let pad = width.saturating_sub(logo_w) / 2;
+        for (ri, raw) in WELCOME_LOGO.iter().enumerate() {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            let mut col = 0usize;
+            for ch in raw.chars() {
+                let cw = UnicodeWidthChar::width(ch).unwrap_or(1);
+                if ch == ' ' {
+                    spans.push(Span::raw(" ".repeat(cw)));
+                } else {
+                    let t = col as f32 * 0.042 + ri as f32 * 0.045;
+                    spans.push(Span::styled(
+                        ch.to_string(),
+                        Style::default().fg(th.scale_at(t)).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                col += cw;
+            }
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(""));
+    }
+
+    let tw = UnicodeWidthStr::width(title);
+    lines.push(centered_line(
+        gradient_spans(title, th, 0.15, 0.07, true),
+        tw,
+        width,
+    ));
+    for (txt, col) in [(&hint1.to_string(), th.subtext0), (&hint2.to_string(), th.overlay0)] {
+        lines.push(centered_line(
+            vec![Span::styled(txt.clone(), dim(col))],
+            UnicodeWidthStr::width(txt.as_str()),
+            width,
+        ));
+    }
+    if show_version {
+        lines.push(centered_line(
+            vec![Span::styled(version.clone(), dim(th.overlay0))],
+            UnicodeWidthStr::width(version.as_str()),
+            width,
+        ));
+    }
+    lines
+}
+
 fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
     let th = &app.theme;
     let base = Style::default().fg(th.text);
@@ -914,15 +1061,61 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
             dim(th.subtext0),
         ));
     }
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(dim(th.border))
-        .title(Line::from(title))
-        .title_bottom(Line::from(Span::styled(follow_txt, dim(th.overlay0))).right_aligned());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    // Pas de cadre autour de la conversation : le titre reste sur la première
+    // ligne (état de suivi à droite) et l'indicateur de position sur la
+    // dernière, le transcript garde la même hauteur que sous l'ancien cadre.
+    let (head, inner, foot) = if area.height >= 3 {
+        (
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            },
+            Rect {
+                x: area.x,
+                y: area.y + 1,
+                width: area.width,
+                height: area.height - 2,
+            },
+            Rect {
+                x: area.x,
+                y: area.y + area.height - 1,
+                width: area.width,
+                height: 1,
+            },
+        )
+    } else {
+        (Rect::default(), area, Rect::default())
+    };
+    if head.height > 0 {
+        // l'état de suivi a sa place réservée à droite pour ne pas recouvrir le titre
+        let follow_w = (UnicodeWidthStr::width(follow_txt.as_str()) as u16).min(head.width);
+        let title_area = Rect {
+            width: head.width.saturating_sub(follow_w),
+            ..head
+        };
+        frame.render_widget(Paragraph::new(Line::from(title)), title_area);
+        let follow_area = Rect {
+            x: head.x + head.width - follow_w,
+            width: follow_w,
+            ..head
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(follow_txt, dim(th.overlay0)))).right_aligned(),
+            follow_area,
+        );
+    }
 
-    let tagged = wrap_tagged(build_transcript(app, inner.width as usize), inner.width as usize);
+    // Conversation vide (ouverture, /clear) : écran d'accueil avec le logo.
+    let tagged: Vec<(usize, Line<'static>)> = if app.msgs.is_empty() && !app.replaying {
+        welcome_lines(th, inner.width as usize, inner.height as usize)
+            .into_iter()
+            .map(|l| (usize::MAX, l))
+            .collect()
+    } else {
+        wrap_tagged(build_transcript(app, inner.width as usize), inner.width as usize)
+    };
     let total = tagged.len();
     let view = inner.height as usize;
     let max_off = total.saturating_sub(view);
@@ -949,17 +1142,16 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(paragraph, inner);
 
     // léger indicateur de position en bas à gauche du bloc
-    if total > view {
+    if total > view && foot.height > 0 {
         let pos = format!(" {} / {} lignes ", off + view, total);
         let r = Rect {
-            x: area.x + 2,
-            y: area.y + area.height.saturating_sub(1),
-            width: (UnicodeWidthStr::width(pos.as_str()) as u16).min(area.width.saturating_sub(4)),
-            height: 1,
+            width: (UnicodeWidthStr::width(pos.as_str()) as u16).min(foot.width),
+            ..foot
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(pos, dim(th.overlay0))))
-                .style(Style::default().bg(th.bg)),
+            Paragraph::new(Line::from(Span::styled(pos, dim(th.overlay0)))).style(
+                Style::default().bg(th.bg),
+            ),
             r,
         );
     }
@@ -1184,22 +1376,12 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         th.border
     };
-    // Titre haut : « ✎ MESSAGE  ⎇ GIT … ».
-    let width = area.width as usize;
-    let mut left = vec![
+    // Titre haut : « ✎ MESSAGE » (les infos git sont sur la ligne du bas).
+    let left = vec![
         Span::styled(" ✎ ", bold(th.aqua)),
         Span::styled("MESSAGE", bold(th.text)),
-        Span::styled("  ", Style::default()),
+        Span::styled(" ", Style::default()),
     ];
-    let left_w = spans_width(&left);
-    let git = git_spans(app);
-    let max_git = width.saturating_sub(left_w + 2);
-    let git = if spans_width(&git) > max_git {
-        clip_spans(git, max_git, th)
-    } else {
-        git
-    };
-    left.extend(git);
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1585,37 +1767,24 @@ fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Instruction contextuelle affichée dans la ligne du bas.
-fn contextual_hint(app: &App) -> &'static str {
-    if app.pending_permission().is_some() {
-        " y autoriser · a toujours · n refuser "
-    } else if app.is_busy() {
-        " Entrée mettre en file · PgUp/PgDn défiler · Ctrl+C annuler "
-    } else {
-        " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · Alt+←→ sessions · Ctrl+O outils · Ctrl+C annuler / quitter "
-    }
-}
-
+/// Ligne du bas : infos git à gauche, session à droite (les raccourcis sont
+/// accessibles via la commande `/shortcut`).
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let right = format!(" session #{} ", fit(&app.session, 14));
     let total = area.width as usize;
     let rw = UnicodeWidthStr::width(right.as_str());
     let max_left = total.saturating_sub(rw + 1);
-    let hint = contextual_hint(app).trim();
-    let left = if UnicodeWidthStr::width(hint) > max_left {
-        format!(" {} ", truncate(hint, max_left.saturating_sub(2)))
-    } else {
-        format!(" {hint} ")
-    };
-    let lw = UnicodeWidthStr::width(left.as_str());
-    let pad = total.saturating_sub(lw + rw);
-    let line = Line::from(vec![
-        Span::styled(left, dim(th.subtext0)),
-        Span::styled(" ".repeat(pad), Style::default()),
-        Span::styled(right, dim(th.subtext0)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+
+    let mut left = git_spans(app);
+    if spans_width(&left) > max_left {
+        left = clip_spans(left, max_left, th);
+    }
+    let lw = spans_width(&left);
+    let pad = total.saturating_sub(lw + rw).max(1);
+    left.push(Span::styled(" ".repeat(pad), Style::default()));
+    left.push(Span::styled(right, dim(th.subtext0)));
+    frame.render_widget(Paragraph::new(Line::from(left)), area);
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,27 +1810,35 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let input_area = rows[1];
     let footer = rows[2];
 
-    let cols = Layout::horizontal([Constraint::Min(50), Constraint::Length(36)]).split(body);
+    if app.sidebar_hidden {
+        // Alt+B : sidebar masquée, la conversation prend toute la largeur
+        app.sessions_hit.clear();
+        app.proc_hit.clear();
+        draw_chat(frame, body, app);
+    } else {
+        let cols = Layout::horizontal([Constraint::Min(50), Constraint::Length(36)]).split(body);
 
-    draw_chat(frame, cols[0], app);
+        draw_chat(frame, cols[0], app);
 
-    let n_proc = app.running_tools().len().min(5) as u16;
-    let proc_h = if n_proc == 0 { 3 } else { n_proc + 3 };
-    let right = Layout::vertical([
-        Constraint::Length(10),
-        Constraint::Length(proc_h),
-        Constraint::Max(5),
-        Constraint::Length(7),
-        Constraint::Min(8),
-        Constraint::Length(5),
-    ])
-    .split(cols[1]);
-    draw_header(frame, right[0], app);
-    draw_processes(frame, right[1], app);
-    draw_activity(frame, right[2], app);
-    draw_helix(frame, right[3], app);
-    draw_session_panel(frame, right[4], app);
-    draw_model_panel(frame, right[5], app);
+        // Hauteurs fixes pour toutes les cartes de la sidebar (5 lignes de
+        // processus, 3 d'activité) : un shell qui démarre ou se termine ne
+        // décale plus les autres cartes. Seule SESSION reste flexible.
+        let right = Layout::vertical([
+            Constraint::Length(10),
+            Constraint::Length(7),
+            Constraint::Length(5),
+            Constraint::Length(7),
+            Constraint::Min(6),
+            Constraint::Length(5),
+        ])
+        .split(cols[1]);
+        draw_header(frame, right[0], app);
+        draw_processes(frame, right[1], app);
+        draw_activity(frame, right[2], app);
+        draw_helix(frame, right[3], app);
+        draw_session_panel(frame, right[4], app);
+        draw_model_panel(frame, right[5], app);
+    }
 
     // surbrillance de la sélection souris dans la conversation
     if let Some(sel) = app.sel {

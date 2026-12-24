@@ -144,7 +144,9 @@ Visual style flag: `--style mix|blocks|braille|stipple|density`, default **mix**
 ### Typing a message
 - **Multi-line input**: `Enter` sends · `Shift+Enter` or `Ctrl+J` inserts a newline ·
   bracketed paste works · full editing (`←→`, `Home/End`, `Ctrl+A/E/U/K/W`, `Alt+Backspace`,
-  `Delete`) · `↑/↓` = message history · `Ctrl+U` clears the line.
+  `Delete`) · `↑/↓` = message history · `Ctrl+U` clears the line. The MESSAGE card grows up to
+  6 lines and then scrolls to keep the cursor visible (with a `7–12/12 lines` indicator on its
+  border).
 - **Message queue**: send a message while goose is busy and it's queued, then sent automatically
   when the current turn finishes.
 

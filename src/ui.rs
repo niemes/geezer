@@ -1383,12 +1383,11 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
         Span::styled(" ", Style::default()),
     ];
 
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
         .title(Line::from(left));
     let inner = block.inner(area);
-    frame.render_widget(block, area);
 
     let text_w = (inner.width as usize).saturating_sub(2).max(1);
 
@@ -1400,6 +1399,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
                 Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
             ),
         ];
+        frame.render_widget(block, area);
         frame.render_widget(Paragraph::new(Line::from(spans)), inner);
         return if app.live { Some((inner.x + 2, inner.y)) } else { None };
     }
@@ -1434,8 +1434,29 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     }
 
     let max_rows = inner.height as usize;
+    // La carte MESSAGE a une hauteur max (6 lignes) : au-delà, on fait défiler
+    // le texte pour garder le curseur visible.
+    let scroll = if max_rows == 0 || cursor_pos.0 < max_rows {
+        0
+    } else {
+        cursor_pos.0 + 1 - max_rows
+    };
+    let scroll = scroll.min(lines.len().saturating_sub(max_rows));
+    let total = lines.len();
+    if total > max_rows {
+        let end = (scroll + max_rows).min(total);
+        block = block.title(
+            Line::from(Span::styled(
+                format!(" {}–{}/{} lines ", scroll + 1, end, total),
+                dim(th.overlay0),
+            ))
+            .right_aligned(),
+        );
+    }
+    frame.render_widget(block, area);
+
     let mut out_lines: Vec<Line<'static>> = Vec::new();
-    for (i, chars) in lines.iter().take(max_rows).enumerate() {
+    for (i, chars) in lines.iter().enumerate().skip(scroll).take(max_rows) {
         let prefix = if i == 0 {
             Span::styled("❯ ", bold(th.aqua))
         } else {
@@ -1454,7 +1475,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
 
     if app.live {
         let x = inner.x + 2 + cursor_pos.1 as u16;
-        let y = inner.y + cursor_pos.0 as u16;
+        let y = inner.y + (cursor_pos.0.saturating_sub(scroll)) as u16;
         let x = x.min(inner.x + inner.width.saturating_sub(1));
         let y = y.min(inner.y + inner.height.saturating_sub(1));
         Some((x, y))
@@ -2198,3 +2219,49 @@ fn gauge_spans(
 
 #[allow(dead_code)]
 fn _alignment_hint(_: Alignment, _: Msg) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::DotStyle;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn input_card_scrolls_to_keep_cursor_visible() {
+        let th = Theme::terminal();
+        let mut app = App::new(th, false, true, DotStyle::Mix);
+        app.live = true;
+        app.input = (1..=12)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.cursor = app.input.len();
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let area = Rect::new(0, 0, 60, 8); // inner height = 6 rows
+        let mut cur = None;
+        terminal
+            .draw(|f| {
+                cur = draw_input(f, area, &app);
+            })
+            .unwrap();
+
+        // 12 lines, 6 visible: the last line sits on the last inner row
+        let (_, y) = cur.unwrap();
+        assert_eq!(y, area.y + 1 + 5);
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for row in 0..8 {
+            for col in 0..60 {
+                screen.push_str(buf.cell((col, row)).unwrap().symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("line 12"), "last line must be visible:\n{screen}");
+        assert!(screen.contains("line 7"), "scrolled page starts at line 7:\n{screen}");
+        assert!(!screen.contains("line 6"), "line 6 should be scrolled out:\n{screen}");
+        assert!(screen.contains("7–12/12 lines"), "scroll indicator missing:\n{screen}");
+    }
+}

@@ -389,7 +389,7 @@ fn parse_sessions(result: &Value) -> Vec<SessionEntry> {
             }
             let title = {
                 let t = s(s_, "title");
-                if t.is_empty() { "(sans titre)".to_string() } else { t }
+                if t.is_empty() { "(untitled)".to_string() } else { t }
             };
             out.push(SessionEntry {
                 id,
@@ -438,7 +438,7 @@ fn run_external(cwd: String, cmd_rx: Receiver<AcpCmd>, ev_tx: Sender<AcpEvent>) 
         Ok(c) => c,
         Err(e) => {
             let _ = ev_tx.send(AcpEvent::Error(format!(
-                "impossible de lancer `goose acp` : {e} (goose est-il dans le PATH ?)"
+                "failed to launch `goose acp`: {e} (is goose in the PATH?)"
             )));
             return;
         }
@@ -455,14 +455,14 @@ fn run_embedded(cwd: String, cmd_rx: Receiver<AcpCmd>, ev_tx: Sender<AcpEvent>) 
     let (client, server) = match std::os::unix::net::UnixStream::pair() {
         Ok(p) => p,
         Err(e) => {
-            let _ = ev_tx.send(AcpEvent::Error(format!("socket interne: {e}")));
+            let _ = ev_tx.send(AcpEvent::Error(format!("internal socket: {e}")));
             return;
         }
     };
     let writer = match client.try_clone() {
         Ok(w) => w,
         Err(e) => {
-            let _ = ev_tx.send(AcpEvent::Error(format!("socket interne: {e}")));
+            let _ = ev_tx.send(AcpEvent::Error(format!("internal socket: {e}")));
             return;
         }
     };
@@ -486,19 +486,19 @@ fn spawn_embedded_goose(server: std::os::unix::net::UnixStream, ev_tx: Sender<Ac
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = ev_tx.send(AcpEvent::Error(format!("runtime goose: {e}")));
+                    let _ = ev_tx.send(AcpEvent::Error(format!("goose runtime: {e}")));
                     return;
                 }
             };
             rt.block_on(async move {
                 if let Err(e) = server.set_nonblocking(true) {
-                    let _ = ev_tx.send(AcpEvent::Error(format!("goose embarqué: {e}")));
+                    let _ = ev_tx.send(AcpEvent::Error(format!("embedded goose: {e}")));
                     return;
                 }
                 let stream = match tokio::net::UnixStream::from_std(server) {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = ev_tx.send(AcpEvent::Error(format!("goose embarqué: {e}")));
+                        let _ = ev_tx.send(AcpEvent::Error(format!("embedded goose: {e}")));
                         return;
                     }
                 };
@@ -518,13 +518,13 @@ fn spawn_embedded_goose(server: std::os::unix::net::UnixStream, ev_tx: Sender<Ac
                         let _ = goose::acp::server::serve(conn, r.compat(), w.compat_write()).await;
                     }
                     Err(e) => {
-                        let _ = ev_tx.send(AcpEvent::Error(format!("goose embarqué: {e}")));
+                        let _ = ev_tx.send(AcpEvent::Error(format!("embedded goose: {e}")));
                     }
                 }
             });
         });
     if let Err(e) = spawned {
-        let _ = ev_tx_err.send(AcpEvent::Error(format!("thread goose embarqué: {e}")));
+        let _ = ev_tx_err.send(AcpEvent::Error(format!("embedded goose thread: {e}")));
     }
 }
 
@@ -593,7 +593,7 @@ fn protocol_loop(
                             let title = v
                                 .pointer("/params/toolCall/title")
                                 .and_then(|t| t.as_str())
-                                .unwrap_or("outil")
+                                .unwrap_or("tool")
                                 .to_string();
                             let tool_call_id = v
                                 .pointer("/params/toolCall/toolCallId")
@@ -718,7 +718,7 @@ fn protocol_loop(
                     let _ = id;
                 }
             }
-            let _ = ev_tx.send(AcpEvent::Error("goose acp s'est arrêté".to_string()));
+            let _ = ev_tx.send(AcpEvent::Error("goose acp exited".to_string()));
         });
     }
 

@@ -15,7 +15,7 @@ use crate::git::{self, GitInfo};
 use crate::theme::Theme;
 
 /// Liste des raccourcis clavier (affichée par `/shortcut` et `/help`).
-const SHORTCUTS_HELP: &str = "Entrée envoyer · Maj+Entrée/Ctrl+J nouvelle ligne · Tab compléter / · ↑↓ historique · Maj+Tab mode · Alt+↑↓ ou Alt+←→ changer de session (ou clic dans SESSIONS) · Alt+B masquer/afficher la sidebar · PgUp/PgDn ou molette défiler · glisser souris = sélectionner/copier · clic boîte d'outil ou Ctrl+O = détail complet (↑↓ défiler, x tuer l'outil, s arrêter le tour) · panneau PROCESSUS = shells/sous-agents en cours (clic = détail) · Ctrl+X stop · Ctrl+Y copier la réponse · Ctrl+C annuler / quitter";
+const SHORTCUTS_HELP: &str = "Enter send · Shift+Enter/Ctrl+J new line · Tab complete / · ↑↓ history · Shift+Tab mode · Alt+↑↓ or Alt+←→ switch session (or click in the SESSION panel) · Alt+B hide/show sidebar · PgUp/PgDn or wheel scroll · drag mouse = select/copy · click tool box or Ctrl+O = full detail (↑↓ scroll, x kill tool, s stop turn) · PROCESSES panel = running shells/sub-agents (click = detail) · Ctrl+X stop · Ctrl+Y copy reply · Ctrl+C cancel / quit";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DotStyle {
@@ -109,15 +109,15 @@ pub struct Todo {
 }
 
 const DEMO_PROMPTS: [&str; 3] = [
-    "Compile le crate et vérifie le rendu.",
-    "Ajoute une animation de pulse sur la bordure du header.",
-    "Branche le flux AgentEvent sur le transcript.",
+    "Compile the crate and check the rendering.",
+    "Add a pulse animation to the header border.",
+    "Wire the AgentEvent stream into the transcript.",
 ];
 
 const REPLIES: [&str; 3] = [
-    "Je lance le build en mode `release` et je surveille la sortie :\n\n## Étapes en cours\n- compilation des widgets ratatui (layout, gauges, sparkline)\n- branchement du flux `AgentEvent` sur le transcript\n- animation du header : gradient + pulse de bordure\n\nLe binaire fait ~2 Mo une fois strippé, on reste très loin des 200 Mo du CLI complet. Je te tiens au jus dès que la compilation passe.",
-    "Bonne idée. Je modifie la bordure du cartouche header pour qu'elle pulse entre `aqua` et `yellow` :\n\n## Changement\n- interpolation sinusoïdale dans la palette gruvbox\n- période de 48 ticks (~1,6 s à 30 fps)\n- le titre reste lisible pendant toute l'animation\n\nJe relance le crate pour vérifier le rendu en headless avec le `TestBackend`.",
-    "Je branche le flux d'événements du cœur goose sur le transcript :\n\n## Mapping\n- `AgentEvent::Message` → messages user / assistant\n- `AgentEvent::MessageUsage` → compteurs tokens + coût\n- `AgentEvent::Usage` → sparkline de débit\n- `McpNotification` → boîtes d'outils encadrées\n\nLe moteur ne change pas d'une ligne : seule la couche de rendu est remplacée.",
+    "I'm kicking off the `release` build and watching the output:\n\n## Current steps\n- compiling the ratatui widgets (layout, gauges, sparkline)\n- wiring the `AgentEvent` stream into the transcript\n- header animation: gradient + border pulse\n\nThe binary is ~2 MB once stripped, far below the 200 MB of the full CLI. I'll let you know as soon as the build passes.",
+    "Good idea. I'll change the header cartouche border so it pulses between `aqua` and `yellow`:\n\n## Change\n- sinusoidal interpolation in the gruvbox palette\n- 48-tick period (~1.6 s at 30 fps)\n- the title stays readable throughout the animation\n\nI'll rebuild the crate to check the headless rendering with the `TestBackend`.",
+    "I'm wiring the goose core event stream into the transcript:\n\n## Mapping\n- `AgentEvent::Message` → user / assistant messages\n- `AgentEvent::MessageUsage` → token counters + cost\n- `AgentEvent::Usage` → throughput sparkline\n- `McpNotification` → framed tool boxes\n\nThe engine doesn't change by a single line: only the rendering layer is replaced.",
 ];
 
 /// Débit simulé (tok/s) en fonction du tick.
@@ -293,9 +293,9 @@ impl App {
             ],
             todos: vec![
                 Todo { text: "Layout ratatui", done: true },
-                Todo { text: "Sidebar + header animé", done: true },
-                Todo { text: "Brancher goose via ACP", done: true },
-                Todo { text: "Installer le binaire ~/.local/bin", done: true },
+                Todo { text: "Sidebar + animated header", done: true },
+                Todo { text: "Wire goose through ACP", done: true },
+                Todo { text: "Install the ~/.local/bin binary", done: true },
             ],
             started_tick: 0,
             effort: 4,
@@ -343,9 +343,9 @@ impl App {
             app.start_reply(DEMO_PROMPTS[0]);
         } else {
             let txt = if acp::embedded() {
-                format!("connexion au moteur goose embarqué v{}…", acp::GOOSE_VERSION)
+                format!("connecting to the embedded goose engine v{}…", acp::GOOSE_VERSION)
             } else {
-                "connexion à `goose acp` (externe)…".into()
+                "connecting to `goose acp` (external)…".into()
             };
             app.activity.push(Activity {
                 tick: 0,
@@ -360,19 +360,19 @@ impl App {
     fn seed_transcript(&mut self) {
         self.msgs.push(Msg {
             role: Role::System,
-            text: "session #a3f9c2 démarrée · provider ollama_cloud · modèle deepseek-v4.1-flash".into(),
+            text: "session #a3f9c2 started · provider ollama_cloud · model deepseek-v4.1-flash".into(),
             tool: None,
             streaming: false,
         });
         self.msgs.push(Msg {
             role: Role::User,
-            text: "Salut Goose ! Montre-moi ce que tu vaux visuellement.".into(),
+            text: "Hey Goose! Show me what you've got visually.".into(),
             tool: None,
             streaming: false,
         });
         self.msgs.push(Msg {
             role: Role::Assistant,
-            text: "## geezer — custom goose TUI\n\nUn **TUI ratatui** plein écran pour goose :\n- transcript qui défile vers le haut, ancré en bas\n- sidebar session / processus / activité\n- cartouche header animé (gradient, pulse, sparkline)\n- input en bas + popup `/commandes`\n\nLe tout dans un seul binaire Rust (~30 fps).".into(),
+            text: "## geezer — custom goose TUI\n\nA full-screen **ratatui TUI** for goose:\n- transcript scrolling up, anchored at the bottom\n- session / processes / activity sidebar\n- animated header cartouche (gradient, pulse, sparkline)\n- input at the bottom + `/commands` popup\n\nAll in a single Rust binary (~30 fps).".into(),
             tool: None,
             streaming: false,
         });
@@ -397,7 +397,7 @@ impl App {
         });
         self.msgs.push(Msg {
             role: Role::Assistant,
-            text: "Le squelette est en place. Je lance le build release pour vérifier que tout tient :".into(),
+            text: "The skeleton is in place. Starting the release build to make sure everything holds together:".into(),
             tool: None,
             streaming: false,
         });
@@ -408,19 +408,19 @@ impl App {
             tick: 0,
             glyph: "◆",
             accent: Accent::Aqua,
-            text: "session #a3f9c2 démarrée".into(),
+            text: "session #a3f9c2 started".into(),
         });
         self.activity.push(Activity {
             tick: 1,
             glyph: "●",
             accent: Accent::Green,
-            text: "extension developer chargée".into(),
+            text: "extension developer loaded".into(),
         });
         self.activity.push(Activity {
             tick: 2,
             glyph: "●",
             accent: Accent::Green,
-            text: "extension analyze chargée".into(),
+            text: "extension analyze loaded".into(),
         });
     }
 
@@ -679,16 +679,16 @@ impl App {
             })
             .collect();
         let local = [
-            ("/resume", "Reprendre une session goose précédente"),
-            ("/sessions", "Naviguer entre les sessions (liste)"),
-            ("/model", "Changer de modèle"),
-            ("/provider", "Changer de provider"),
-            ("/clear", "Effacer la conversation"),
-            ("/new", "Nouvelle session (écran d'accueil)"),
-            ("/copy", "Copier la dernière réponse dans le presse-papier"),
-            ("/shortcut", "Afficher les raccourcis clavier"),
-            ("/help", "Aide et raccourcis"),
-            ("/quit", "Quitter geezer"),
+            ("/resume", "Resume a previous goose session"),
+            ("/sessions", "Browse sessions (list)"),
+            ("/model", "Change model"),
+            ("/provider", "Change provider"),
+            ("/clear", "Clear the conversation"),
+            ("/new", "New session (welcome screen)"),
+            ("/copy", "Copy the last reply to the clipboard"),
+            ("/shortcut", "Show keyboard shortcuts"),
+            ("/help", "Help and shortcuts"),
+            ("/quit", "Quit geezer"),
         ];
         for (c, d) in local {
             if !out.iter().any(|(n, _)| n == c) {
@@ -725,7 +725,7 @@ impl App {
                     tick: self.tick,
                     glyph: "✦",
                     accent: Accent::Aqua,
-                    text: "conversation effacée".into(),
+                    text: "conversation cleared".into(),
                 });
                 return false;
             }
@@ -749,7 +749,7 @@ impl App {
                         tick: self.tick,
                         glyph: "✗",
                         accent: Accent::Red,
-                        text: "aucun modèle disponible (pas connecté ?)".into(),
+                        text: "no models available (not connected?)".into(),
                     });
                 } else {
                     let cur = self
@@ -767,7 +767,7 @@ impl App {
                         tick: self.tick,
                         glyph: "✗",
                         accent: Accent::Red,
-                        text: "aucun provider disponible (pas connecté ?)".into(),
+                        text: "no providers available (not connected?)".into(),
                     });
                 } else {
                     let cur = self
@@ -833,7 +833,7 @@ impl App {
                     tick: self.tick,
                     glyph: "◆",
                     accent: Accent::Aqua,
-                    text: format!("modèle → {}", self.model),
+                    text: format!("model → {}", self.model),
                 });
             }
         }
@@ -901,9 +901,9 @@ impl App {
             glyph: "✦",
             accent: Accent::Aqua,
             text: if was_busy {
-                "tour annulé — nouvelle session".into()
+                "turn cancelled — new session".into()
             } else {
-                "nouvelle session".into()
+                "new session".into()
             },
         });
     }
@@ -921,7 +921,7 @@ impl App {
                 tick: self.tick,
                 glyph: "⌛",
                 accent: Accent::Aqua,
-                text: "chargement des sessions goose…".into(),
+                text: "loading goose sessions…".into(),
             });
         }
     }
@@ -1036,9 +1036,9 @@ impl App {
             glyph: "⟲",
             accent: Accent::Aqua,
             text: if was_busy {
-                format!("tour annulé — reprise de #{}…", id)
+                format!("turn cancelled — resuming #{}…", id)
             } else {
-                format!("reprise de #{}…", id)
+                format!("resuming #{}…", id)
             },
         });
     }
@@ -1083,7 +1083,7 @@ impl App {
                 tick: self.tick,
                 glyph: "✗",
                 accent: Accent::Red,
-                text: "impossible de supprimer la session en cours".into(),
+                text: "cannot delete the current session".into(),
             });
             return;
         }
@@ -1095,7 +1095,7 @@ impl App {
             tick: self.tick,
             glyph: "🗑",
             accent: Accent::Red,
-            text: format!("suppression de #{} ({})…", id, truncate(&title, 24)),
+            text: format!("deleting #{} ({})…", id, truncate(&title, 24)),
         });
         // reste dans le picker, retire l'élément localement
         self.sessions.retain(|s| s.id != id);
@@ -1128,9 +1128,9 @@ impl App {
         if ext == "developer" && name == "shell" {
             let n = acp::kill_shell_processes(&args);
             let txt = if n > 0 {
-                format!("⏹ shell tué ({} proc.) : {}", n, truncate(&args, 36))
+                format!("⏹ shell killed ({} proc.): {}", n, truncate(&args, 36))
             } else {
-                format!("⏹ impossible de trouver le processus : {}", truncate(&args, 36))
+                format!("⏹ could not find the process: {}", truncate(&args, 36))
             };
             self.activity.push(Activity {
                 tick: self.tick,
@@ -1145,7 +1145,7 @@ impl App {
                 tick: self.tick,
                 glyph: "⏹",
                 accent: Accent::Red,
-                text: format!("arrêt demandé : {}", truncate(&args, 42)),
+                text: format!("stop requested: {}", truncate(&args, 42)),
             });
         }
     }
@@ -1280,7 +1280,7 @@ impl App {
                     tick: self.tick,
                     glyph: "⎘",
                     accent: Accent::Aqua,
-                    text: format!("réponse copiée ({} car.)", t.chars().count()),
+                    text: format!("reply copied ({} chars)", t.chars().count()),
                 });
             }
             None => {}
@@ -1347,7 +1347,7 @@ impl App {
                 tick: self.tick,
                 glyph: "…",
                 accent: Accent::Subtext,
-                text: format!("en file d'attente : {}", truncate(&text, 40)),
+                text: format!("queued: {}", truncate(&text, 40)),
             });
             return;
         }
@@ -1381,7 +1381,7 @@ impl App {
             tick: self.tick,
             glyph: "■",
             accent: Accent::Red,
-            text: "annulation demandée".into(),
+            text: "cancel requested".into(),
         });
     }
 
@@ -1433,7 +1433,7 @@ impl App {
                 tick: self.tick,
                 glyph: "✋",
                 accent: Accent::Yellow,
-                text: format!("encore {} demande(s) de permission", self.pending_permissions.len()),
+                text: format!("{} permission request(s) still pending", self.pending_permissions.len()),
             });
         }
     }
@@ -1521,9 +1521,9 @@ impl App {
                 self.provider = info.provider;
                 self.mode = info.mode;
                 let txt = if acp::embedded() {
-                    format!("connecté à goose v{} · {} · {}", acp::GOOSE_VERSION, self.provider, self.model)
+                    format!("connected to goose v{} · {} · {}", acp::GOOSE_VERSION, self.provider, self.model)
                 } else {
-                    format!("connecté à goose (externe) · {} · {}", self.provider, self.model)
+                    format!("connected to goose (external) · {} · {}", self.provider, self.model)
                 };
                 self.activity.push(Activity {
                     tick: self.tick,
@@ -1636,7 +1636,7 @@ impl App {
                             tick: self.tick,
                             glyph: if ok { "✓" } else { "✗" },
                             accent: if ok { Accent::Green } else { Accent::Red },
-                            text: if ok { "tool terminé".into() } else { "tool en échec".into() },
+                            text: if ok { "tool done".into() } else { "tool failed".into() },
                         });
                     }
                 }
@@ -1658,9 +1658,9 @@ impl App {
                 self.tokens_in += input;
                 self.tokens_out += output;
                 let txt = if stop_reason == "cancelled" {
-                    "tour annulé".to_string()
+                    "turn cancelled".to_string()
                 } else {
-                    format!("fin du tour · {output} tok out")
+                    format!("end of turn · {output} tok out")
                 };
                 self.activity.push(Activity {
                     tick: self.tick,
@@ -1674,7 +1674,7 @@ impl App {
                         tick: self.tick,
                         glyph: "✉",
                         accent: Accent::Orange,
-                        text: format!("file → {}", truncate(&next, 44)),
+                        text: format!("queue → {}", truncate(&next, 44)),
                     });
                     self.send_prompt_now(next);
                 }
@@ -1717,7 +1717,7 @@ impl App {
                     glyph: "✋",
                     accent: Accent::Yellow,
                     text: format!(
-                        "permission demandée ({n} en attente) : {}",
+                        "permission requested ({n} pending): {}",
                         truncate(&title, 34)
                     ),
                 });
@@ -1756,7 +1756,7 @@ impl App {
                             tick: self.tick,
                             glyph: "✗",
                             accent: Accent::Red,
-                            text: "aucune session à reprendre".into(),
+                            text: "no sessions to resume".into(),
                         });
                     } else {
                         let cur = self
@@ -1775,7 +1775,7 @@ impl App {
                         tick: self.tick,
                         glyph: "🗑",
                         accent: Accent::Red,
-                        text: format!("session #{} supprimée", id),
+                        text: format!("session #{} deleted", id),
                     });
                 }
                 self.request_sessions(false);
@@ -1797,7 +1797,7 @@ impl App {
                     tick: self.tick,
                     glyph: "⟲",
                     accent: Accent::Aqua,
-                    text: format!("session #{} reprise", self.session),
+                    text: format!("session #{} resumed", self.session),
                 });
                 self.request_sessions(false);
             }
@@ -1849,7 +1849,7 @@ impl App {
                         tick: self.tick,
                         glyph: "✦",
                         accent: Accent::Purple,
-                        text: "réponse terminée".into(),
+                        text: "reply finished".into(),
                     });
                 }
             }
@@ -1873,7 +1873,7 @@ impl App {
                         tick: self.tick,
                         glyph: "✓",
                         accent: Accent::Green,
-                        text: format!("tool shell terminé en {:.1}s", dur as f32 / 1000.0),
+                        text: format!("shell tool finished in {:.1}s", dur as f32 / 1000.0),
                     });
                 }
                 self.tool_idx = None;

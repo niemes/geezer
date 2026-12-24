@@ -41,12 +41,12 @@ const WELCOME_LOGO: [&str; 24] = [
 ];
 
 const SLASH_SUGGESTIONS: [(&str, &str); 6] = [
-    ("/help", "Afficher l'aide"),
-    ("/mode", "Mode d'approbation des tools"),
-    ("/t dark", "Basculer le thème"),
-    ("/compact", "Compacter le contexte"),
-    ("/clear", "Effacer la conversation"),
-    ("/quit", "Quitter"),
+    ("/help", "Show help"),
+    ("/mode", "Tool approval mode"),
+    ("/t dark", "Toggle the theme"),
+    ("/compact", "Compact the context"),
+    ("/clear", "Clear the conversation"),
+    ("/quit", "Quit"),
 ];
 
 fn spinner(tick: u64) -> &'static str {
@@ -283,7 +283,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     if !active {
         let mut out: Vec<Line<'static>> = Vec::new();
         let (glyph, gcol, status_txt) = match t.status {
-            ToolStatus::Error => ("✗", th.red, " · erreur".to_string()),
+            ToolStatus::Error => ("✗", th.red, " · error".to_string()),
             _ => (
                 "✓",
                 th.green,
@@ -329,7 +329,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
                 Span::styled("   ", Style::default()),
                 Span::styled(
                     format!(
-                        "… +{} ligne{} · clic ou Ctrl+O pour tout voir",
+                        "… +{} line{} · click or Ctrl+O to see all",
                         hidden,
                         if hidden > 1 { "s" } else { "" }
                     ),
@@ -354,7 +354,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
                         (elapsed as f32 / t.eta_ticks as f32).min(0.995) * 100.0
                     )
                 } else {
-                    format!("{} {} · en cours", spinner(app.tick), fmt_secs(elapsed))
+                    format!("{} {} · running", spinner(app.tick), fmt_secs(elapsed))
                 };
                 (th.yellow, txt)
             }
@@ -366,7 +366,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
                     format!("✓ {:.1}s", t.duration_ms as f32 / 1000.0)
                 },
             ),
-            ToolStatus::Error => (th.red, "✗ erreur".to_string()),
+            ToolStatus::Error => (th.red, "✗ error".to_string()),
         }
     };
 
@@ -419,7 +419,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     if hidden > 0 {
         out.push(box_row(
             vec![Span::styled(
-                format!("… +{} ligne{} · clic ou Ctrl+O pour tout voir", hidden, if hidden > 1 { "s" } else { "" }),
+                format!("… +{} line{} · click or Ctrl+O to see all", hidden, if hidden > 1 { "s" } else { "" }),
                 dim(th.overlay0),
             )],
             border,
@@ -431,7 +431,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     if pending {
         out.push(box_row(
             vec![Span::styled(
-                "⏸ en attente de ton autorisation (y autoriser · a toujours · n refuser)",
+                "⏸ waiting for your approval (y allow · a always · n deny)",
                 Style::default().fg(th.on_accent).bg(th.yellow).add_modifier(Modifier::BOLD),
             )],
             border,
@@ -451,7 +451,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
         let label = format!(
             "{} {} · {}",
             spinner(app.tick),
-            if real { "exécution" } else { "compiling" },
+            if real { "running" } else { "compiling" },
             fmt_secs(elapsed)
         );
         let pct = if real { " … ".to_string() } else { format!(" {:.0}%", ratio * 100.0) };
@@ -539,13 +539,13 @@ fn welcome_lines(th: &Theme, width: usize, height: usize) -> Vec<Line<'static>> 
         .unwrap_or(0);
     let logo_h = WELCOME_LOGO.len();
 
-    let title = "Bienvenue dans Geezer";
-    let hint1 = "tape un message pour commencer";
-    let hint2 = "/ commandes · ↑↓ historique · Ctrl+C quitter";
+    let title = "Welcome to Geezer";
+    let hint1 = "type a message to get started";
+    let hint2 = "/ commands · ↑↓ history · Ctrl+C quit";
     let engine = if crate::acp::embedded() {
-        "moteur goose embarqué"
+        "embedded goose engine"
     } else {
-        "moteur goose externe"
+        "external goose engine"
     };
     let version = format!(
         "v{} · {} v{}",
@@ -750,8 +750,8 @@ fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(dim(border))
         .title(Line::from(vec![
             Span::styled(" ∿ ", bold(th.aqua)),
-            Span::styled("HÉLIX", bold(th.text)),
-            Span::styled(" · flux E/S", dim(th.overlay0)),
+            Span::styled("HELIX", bold(th.text)),
+            Span::styled(" · I/O flow", dim(th.overlay0)),
         ]));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -882,7 +882,7 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     lines.push(Line::from(vec![
         Span::styled(format!(" #{}", fit(&app.session, 14)), dim(th.subtext0)),
         Span::styled(
-            format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
+            format!(" · {} · {} turn{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
             dim(th.subtext1),
         ),
     ]));
@@ -982,7 +982,7 @@ fn git_spans(app: &App) -> Vec<Span<'static>> {
         spans.push(Span::styled(format!(" ↑{} ↓{}", g.ahead, g.behind), dim(th.subtext0)));
     }
     spans.push(Span::styled(
-        format!("  ±{} fichier{}", g.changed, if g.changed > 1 { "s" } else { "" }),
+        format!("  ±{} file{}", g.changed, if g.changed > 1 { "s" } else { "" }),
         dim(th.subtext1),
     ));
     if g.added > 0 {
@@ -992,9 +992,9 @@ fn git_spans(app: &App) -> Vec<Span<'static>> {
         spans.push(Span::styled(format!(" −{}", g.removed), dim(th.red)));
     }
     if g.changed == 0 {
-        spans.push(Span::styled(" · propre", dim(th.green)));
+        spans.push(Span::styled(" · clean", dim(th.green)));
     }
-    let commit = if g.commit.is_empty() { "aucun commit" } else { &g.commit };
+    let commit = if g.commit.is_empty() { "no commit" } else { &g.commit };
     spans.push(Span::styled(format!("  {}", truncate(commit, 24)), dim(th.subtext0)));
     spans
 }
@@ -1047,9 +1047,9 @@ fn clip_spans(spans: Vec<Span<'static>>, max: usize, th: &Theme) -> Vec<Span<'st
 fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     let th = &app.theme;
     let follow_txt = if app.follow {
-        " ⟳ suivi ".to_string()
+        " ⟳ following ".to_string()
     } else {
-        format!(" ↑ scroll {} lignes ", app.scroll_back)
+        format!(" ↑ scrolled {} lines ", app.scroll_back)
     };
     let mut title = vec![
         Span::styled(" ◉ ", dim(th.aqua)),
@@ -1143,7 +1143,7 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // léger indicateur de position en bas à gauche du bloc
     if total > view && foot.height > 0 {
-        let pos = format!(" {} / {} lignes ", off + view, total);
+        let pos = format!(" {} / {} lines ", off + view, total);
         let r = Rect {
             width: (UnicodeWidthStr::width(pos.as_str()) as u16).min(foot.width),
             ..foot
@@ -1164,9 +1164,9 @@ fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(dim(th.border))
         .title(Line::from(vec![
             Span::styled(" ⚙ ", dim(th.yellow)),
-            Span::styled("PROCESSUS", bold(th.text)),
+            Span::styled("PROCESSES", bold(th.text)),
         ]))
-        .title(Line::from(Span::styled(" x tuer ", dim(th.overlay0))).right_aligned());
+        .title(Line::from(Span::styled(" x kill ", dim(th.overlay0))).right_aligned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.proc_hit.clear();
@@ -1177,7 +1177,7 @@ fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
     let inner_w = inner.width as usize;
     if runs.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  aucun shell / sous-agent en cours",
+            "  no running shells / sub-agents",
             dim(th.overlay0),
         )));
     } else {
@@ -1216,9 +1216,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let pulse_col = th.aqua;
     let version = env!("CARGO_PKG_VERSION");
     let chip = if busy {
-        format!(" v{version} · {} EN DIRECT ", spinner(app.tick))
+        format!(" v{version} · {} LIVE ", spinner(app.tick))
     } else {
-        format!(" v{version} · ● prêt ")
+        format!(" v{version} · ● ready ")
     };
     let chip_col = if busy { th.yellow } else { th.green };
     let block = Block::bordered()
@@ -1274,11 +1274,11 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let status_col = if busy { th.yellow } else { th.subtext0 };
     let status_word = match app.phase() {
         "perm" => "permission",
-        "tool" => "outil",
-        "stream" => "génération",
-        "thinking" => "réflexion",
-        "replay" => "reprise",
-        _ => "prêt",
+        "tool" => "tool",
+        "stream" => "generating",
+        "thinking" => "thinking",
+        "replay" => "replaying",
+        _ => "ready",
     };
     // spinner uniquement quand quelque chose tourne ; au repos c'est un point fixe
     let (status_glyph, glyph_col) = if busy {
@@ -1317,7 +1317,7 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(dim(th.border))
         .title(Line::from(vec![
             Span::styled(" ⚡ ", dim(th.yellow)),
-            Span::styled("ACTIVITÉ", bold(th.text)),
+            Span::styled("ACTIVITY", bold(th.text)),
         ]));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1343,7 +1343,7 @@ fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(dim(th.border))
         .title(Line::from(vec![
             Span::styled(" ◆ ", dim(th.aqua)),
-            Span::styled("MODÈLE", bold(th.text)),
+            Span::styled("MODEL", bold(th.text)),
         ]));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1396,7 +1396,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
         let spans = vec![
             Span::styled("❯ ", bold(th.aqua)),
             Span::styled(
-                if app.real && acp_embedded() { "Écris un message à goose… (goose embarqué)" } else if app.real { "Écris un message à goose… (goose acp)" } else { "Écris un message à goose…" },
+                if app.real && acp_embedded() { "Write a message to goose… (embedded goose)" } else if app.real { "Write a message to goose… (goose acp)" } else { "Write a message to goose…" },
                 Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
             ),
         ];
@@ -1483,9 +1483,9 @@ fn draw_slash_popup(frame: &mut Frame, input_area: Rect, app: &App) {
         .style(Style::default().bg(th.surface1))
         .title(Line::from(vec![
             Span::styled(" ⌘ ", dim(th.yellow)),
-            Span::styled("COMMANDES", bold(th.text)),
+            Span::styled("COMMANDS", bold(th.text)),
         ]))
-        .title(Line::from(Span::styled(" Tab compléter · ↑↓ ", dim(th.overlay0))).right_aligned());
+        .title(Line::from(Span::styled(" Tab complete · ↑↓ ", dim(th.overlay0))).right_aligned());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1524,9 +1524,9 @@ fn draw_permission_box(frame: &mut Frame, input_area: Rect, app: &App) {
     let cmd_lines = wrap_text(&format!("❯ {cmd_txt}"), inner_w.saturating_sub(2), 2);
     let mut opt_spans: Vec<Span<'static>> = vec![];
     let keys: Vec<(&str, &str)> = vec![
-        ("y", "autoriser une fois"),
-        ("a", "toujours autoriser"),
-        ("n", "refuser"),
+        ("y", "allow once"),
+        ("a", "always allow"),
+        ("n", "deny"),
     ];
     for (i, (k, lbl)) in keys.iter().enumerate() {
         if i > 0 {
@@ -1547,9 +1547,9 @@ fn draw_permission_box(frame: &mut Frame, input_area: Rect, app: &App) {
     frame.render_widget(Clear, popup);
     let border_col = th.yellow;
     let badge = if app.pending_permissions.len() > 1 {
-        format!(" {} PERMISSIONS EN ATTENTE ", app.pending_permissions.len())
+        format!(" {} PENDING PERMISSIONS ", app.pending_permissions.len())
     } else {
-        " PERMISSION DEMANDÉE ".to_string()
+        " PERMISSION REQUEST ".to_string()
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1566,7 +1566,7 @@ fn draw_permission_box(frame: &mut Frame, input_area: Rect, app: &App) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(vec![
         Span::styled(" ", Style::default()),
-        Span::styled(format!("outil : {}", truncate(&p.title, inner_w.saturating_sub(11))), dim(th.subtext0)),
+        Span::styled(format!("tool: {}", truncate(&p.title, inner_w.saturating_sub(11))), dim(th.subtext0)),
     ]));
     for cl in &cmd_lines {
         lines.push(Line::from(vec![
@@ -1598,22 +1598,22 @@ fn draw_tool_overlay(frame: &mut Frame, app: &App) {
 
     let pending = app.tool_pending_permission(&t.id);
     let status = if pending {
-        "⏸ en attente de permission".to_string()
+        "⏸ waiting for permission".to_string()
     } else {
         match t.status {
             ToolStatus::Running => format!(
-                "{} en cours · {}",
+                "{} running · {}",
                 spinner(app.tick),
                 fmt_secs(app.tick.saturating_sub(t.started_tick))
             ),
             ToolStatus::Done => {
                 if t.duration_ms == 0 {
-                    "✓ terminé".to_string()
+                    "✓ done".to_string()
                 } else {
-                    format!("✓ terminé en {:.1}s", t.duration_ms as f32 / 1000.0)
+                    format!("✓ done in {:.1}s", t.duration_ms as f32 / 1000.0)
                 }
             }
-            ToolStatus::Error => "✗ erreur".to_string(),
+            ToolStatus::Error => "✗ error".to_string(),
         }
     };
     let border = if pending {
@@ -1637,9 +1637,9 @@ fn draw_tool_overlay(frame: &mut Frame, app: &App) {
         .title_bottom(
             Line::from(Span::styled(
                 if t.status == ToolStatus::Running || pending {
-                    " ↑↓ défiler · x tuer / arrêter l'outil · s arrêter le tour · Esc fermer "
+                    " ↑↓ scroll · x kill / stop the tool · s stop the turn · Esc close "
                 } else {
-                    " ↑↓ / PgUp PgDn défiler · molette · Esc / clic ailleurs fermer "
+                    " ↑↓ / PgUp PgDn scroll · wheel · Esc / click outside to close "
                 },
                 dim(th.overlay0),
             ))
@@ -1665,11 +1665,11 @@ fn draw_tool_overlay(frame: &mut Frame, app: &App) {
     if t.output.is_empty() {
         lines.push(Line::from(Span::styled(
             if pending {
-                "  ⏸ en attente de ton autorisation — réponds y / a / n"
+                "  ⏸ waiting for your approval — answer y / a / n"
             } else if t.status == ToolStatus::Running {
-                "  (aucune sortie pour l'instant…)"
+                "  (no output yet…)"
             } else {
-                "  (aucune sortie)"
+                "  (no output)"
             },
             dim(th.subtext0),
         )));
@@ -1717,9 +1717,9 @@ fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
         return;
     }
     let (title, icon) = match p.kind {
-        PickerKind::Resume => ("REPRENDRE UNE SESSION", "⟲"),
-        PickerKind::Model => ("CHOISIR UN MODÈLE", "◆"),
-        PickerKind::Provider => ("CHOISIR UN PROVIDER", "◆"),
+        PickerKind::Resume => ("RESUME SESSION", "⟲"),
+        PickerKind::Model => ("CHOOSE A MODEL", "◆"),
+        PickerKind::Provider => ("CHOOSE A PROVIDER", "◆"),
     };
     let visible = items.len().min(9);
     let height = (visible + 2) as u16;
@@ -1737,7 +1737,7 @@ fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
             Span::styled(format!(" {icon} "), dim(th.aqua)),
             Span::styled(title, bold(th.text)),
         ]))
-        .title(Line::from(Span::styled(" ↑↓ choisir · Entrée valider · Esc annuler ", dim(th.overlay0))).right_aligned());
+        .title(Line::from(Span::styled(" ↑↓ select · Enter confirm · Esc cancel ", dim(th.overlay0))).right_aligned());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 

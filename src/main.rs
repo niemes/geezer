@@ -82,18 +82,18 @@ fn main() -> io::Result<()> {
             "--help" | "-h" => {
                 println!("geezer 0.1 — custom goose TUI");
                 println!(
-                    "  geezer                                   TUI live — moteur goose embarqué v{} (in-process)",
+                    "  geezer                                   live TUI — embedded goose engine v{} (in-process)",
                     acp::GOOSE_VERSION
                 );
-                println!("                                           GEEZER_EXTERNAL_GOOSE=1 = sous-processus `goose acp`");
-                println!("  geezer --demo                            TUI live en mode démo");
-                println!("  geezer --snapshot out.svg [--tick N]     rendu headless en SVG");
-                println!("  geezer --snapshot out.svg --welcome      rendu headless de l'écran d'accueil");
+                println!("                                           GEEZER_EXTERNAL_GOOSE=1 = `goose acp` subprocess");
+                println!("  geezer --demo                            live TUI in demo mode");
+                println!("  geezer --snapshot out.svg [--tick N]     headless SVG render");
+                println!("  geezer --snapshot out.svg --welcome      headless render of the welcome screen");
                 println!("  options: --cols 140 --rows 42");
                 println!("           --style mix|blocks|braille|stipple|density");
-                println!("               mix (défaut) = charts en braille + gauges/loadings en densité");
-                println!("           --palette <theme>  (thème Omarchy pour résoudre les couleurs ANSI du snapshot ;");
-                println!("                               défaut : thème Omarchy courant)");
+                println!("               mix (default) = braille charts + density gauges/loadings");
+                println!("           --palette <theme>  (Omarchy theme used to resolve ANSI colors in the snapshot;");
+                println!("                               default: current Omarchy theme)");
                 return Ok(());
             }
             _ => {}
@@ -133,7 +133,7 @@ fn run_snapshot(
     let svg = snapshot::buffer_to_svg(terminal.backend().buffer(), &pal);
     std::fs::write(path, svg)?;
     println!(
-        "snapshot écrit: {path} ({cols}x{rows}, tick {tick}, palette ANSI: {} #{:02x}{:02x}{:02x})",
+        "snapshot written: {path} ({cols}x{rows}, tick {tick}, ANSI palette: {} #{:02x}{:02x}{:02x})",
         pal.name, pal.bg.0, pal.bg.1, pal.bg.2
     );
     Ok(())
@@ -551,7 +551,7 @@ fn handle_mouse(app: &mut App, m: crossterm::event::MouseEvent) {
                         glyph: "⎘",
                         accent: app::Accent::Aqua,
                         text: format!(
-                            "copié {} ligne{} ({} car.)",
+                            "copied {} line{} ({} chars)",
                             lines,
                             if lines > 1 { "s" } else { "" },
                             text.chars().count()

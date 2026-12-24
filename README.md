@@ -142,7 +142,7 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 │ ✎ MESSAGE  ⎇ GIT … (bordure haute de la boîte)                     │
 │ ❯ …curseur…                          ◆ modèle compact (bordure basse)│
 ├────────────────────────────────────────────────────────────────────┤
-│ footer : raccourcis + session/provider/modèle                      │
+│ footer : instruction contextuelle + session/provider/modèle        │
 └────────────────────────────────────────────────────────────────────┘
 ```
 

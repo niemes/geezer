@@ -1026,10 +1026,11 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let busy = app.is_busy();
     let pulse_col = th.aqua;
+    let version = env!("CARGO_PKG_VERSION");
     let chip = if busy {
-        format!(" {} EN DIRECT ", spinner(app.tick))
+        format!(" v{version} · {} EN DIRECT ", spinner(app.tick))
     } else {
-        " ● prêt ".to_string()
+        format!(" v{version} · ● prêt ")
     };
     let chip_col = if busy { th.yellow } else { th.green };
     let block = Block::bordered()
@@ -1168,13 +1169,6 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         th.border
     };
-    let hint = if app.pending_permission().is_some() {
-        " y autoriser · a toujours · n refuser "
-    } else if app.is_busy() {
-        " Entrée mettre en file · PgUp/PgDn défiler · Ctrl+C annuler "
-    } else {
-        " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · glisser copier · Ctrl+O outils · Ctrl+X stop "
-    };
     // Titre haut : « ✎ MESSAGE  ⎇ GIT … » ; bordure basse à droite : modèle compact.
     let width = area.width as usize;
     let mut left = vec![
@@ -1199,22 +1193,12 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         model
     };
-    let right_w = spans_width(&right);
-
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
         .title(Line::from(left));
     if !right.is_empty() {
         block = block.title_bottom(Line::from(right).right_aligned());
-    }
-    // l'aide ne s'affiche à gauche de la bordure basse que s'il reste la place
-    let hint_w = UnicodeWidthStr::width(hint);
-    if width > hint_w + right_w + 6 {
-        block = block.title_bottom(Line::from(Span::styled(
-            hint.to_string(),
-            dim(th.overlay0),
-        )));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1596,19 +1580,36 @@ fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Instruction contextuelle affichée dans la ligne du bas.
+fn contextual_hint(app: &App) -> &'static str {
+    if app.pending_permission().is_some() {
+        " y autoriser · a toujours · n refuser "
+    } else if app.is_busy() {
+        " Entrée mettre en file · PgUp/PgDn défiler · Ctrl+C annuler "
+    } else {
+        " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · Alt+←→ sessions · Ctrl+O outils · Ctrl+C annuler / quitter "
+    }
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let left = " ◈ geezer 0.1 · glisser = copier · Alt+←→ sessions · Ctrl+O outils · Ctrl+X stop";
     let right = format!(
-        "session #{} · {} · {} ",
+        " session #{} · {} · {} ",
         fit(&app.session, 14), app.provider, app.model
     );
     let total = area.width as usize;
-    let lw = UnicodeWidthStr::width(left);
     let rw = UnicodeWidthStr::width(right.as_str());
+    let max_left = total.saturating_sub(rw + 1);
+    let hint = contextual_hint(app).trim();
+    let left = if UnicodeWidthStr::width(hint) > max_left {
+        format!(" {} ", truncate(hint, max_left.saturating_sub(2)))
+    } else {
+        format!(" {hint} ")
+    };
+    let lw = UnicodeWidthStr::width(left.as_str());
     let pad = total.saturating_sub(lw + rw);
     let line = Line::from(vec![
-        Span::styled(left.to_string(), dim(th.subtext0)),
+        Span::styled(left, dim(th.subtext0)),
         Span::styled(" ".repeat(pad), Style::default()),
         Span::styled(right, dim(th.subtext0)),
     ]);

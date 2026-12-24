@@ -1067,6 +1067,11 @@ impl App {
             .enumerate()
             .filter_map(|(i, m)| {
                 let t = m.tool.as_ref()?;
+                // le `final_output` d'un sous-agent est instantané et sans intérêt
+                // dans PROCESSES (son résultat est déjà la réponse du sous-agent)
+                if t.name == "final_output" {
+                    return None;
+                }
                 let pending = self.tool_pending_permission(&t.id);
                 if t.status == ToolStatus::Running || pending {
                     Some((i, t))

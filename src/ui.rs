@@ -779,8 +779,14 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
                 }
             }
             Role::Tool => {
-                out.push((mi, Line::from("")));
                 if let Some(t) = &m.tool {
+                    // `final_output` est la plomberie interne des sous-agents : son
+                    // résumé est déjà rendu juste après comme réponse de l'assistant,
+                    // inutile de l'afficher deux fois.
+                    if t.name == "final_output" {
+                        continue;
+                    }
+                    out.push((mi, Line::from("")));
                     for l in tool_box(t, width, app, th) {
                         out.push((mi, l));
                     }
@@ -2759,8 +2765,14 @@ mod tests {
         assert!(!screen.contains("Subagent ID:"), "harness prefix leaked:\n{screen}");
         assert!(!screen.contains("turn-context"), "turn-context leaked:\n{screen}");
         assert!(!screen.contains("{\"summary\""), "raw JSON summary leaked:\n{screen}");
+        assert!(!screen.contains("final_output"), "final_output box must not duplicate the reply:\n{screen}");
         assert!(screen.contains("Tâche de test : attendre"), "task text missing:\n{screen}");
         assert!(screen.contains("sous-agent réveillé et prêt"), "summary missing:\n{screen}");
+        assert_eq!(
+            screen.matches("sous-agent réveillé et prêt").count(),
+            1,
+            "the reply must appear exactly once:\n{screen}"
+        );
     }
 
     #[test]

@@ -271,6 +271,9 @@ pub struct App {
     pub sel: Option<Selection>,
     pub chat_inner: Rect,
     pub chat_view: Vec<String>,
+    /// Compteur de position du transcript (« 42 / 120 lines »), affiché à
+    /// droite de la bordure haute de l'input par `draw_input`.
+    pub chat_counter: Option<String>,
     pub slash_sel: usize,
 
     // ACP : modes, modèles/providers, reprise de session
@@ -301,6 +304,7 @@ pub struct App {
     pub refresh_backup: Vec<Msg>,
     /// rafraîchissement final en attente (overlay outil ouvert pendant la fin)
     pub pending_subagent_refresh: bool,
+    pub subagent_refresh_due: u64,
 }
 
 impl App {
@@ -381,6 +385,7 @@ impl App {
             sel: None,
             chat_inner: Rect::default(),
             chat_view: Vec::new(),
+            chat_counter: None,
             slash_sel: 0,
             modes: Vec::new(),
             model_options: Vec::new(),
@@ -400,6 +405,7 @@ impl App {
             refreshing_subagent: false,
             refresh_backup: Vec::new(),
             pending_subagent_refresh: false,
+            subagent_refresh_due: 0,
         };
         if demo {
             app.seed_transcript();
@@ -1253,6 +1259,11 @@ impl App {
                 accent: Accent::Red,
                 text: "sub-agent stopped".into(),
             });
+            if self.subagent_focus.is_some() {
+                // laisse goose enregistrer l'état annulé, puis rafraîchit la vue
+                self.pending_subagent_refresh = true;
+                self.subagent_refresh_due = now + 30;
+            }
         }
     }
 
@@ -1446,6 +1457,7 @@ impl App {
         if focused && status != SubAgentStatus::Running && !self.replaying {
             // récupère la fin du transcript puis envoie la file d'attente
             self.pending_subagent_refresh = true;
+            self.subagent_refresh_due = 0;
             self.start_refresh_subagent();
         } else if focused {
             self.flush_queue();
@@ -2441,6 +2453,7 @@ impl App {
                 .focused_subagent()
                 .is_some_and(|a| a.status == SubAgentStatus::Running);
             if self.pending_subagent_refresh
+                && self.tick >= self.subagent_refresh_due
                 && !self.prompt_in_flight
                 && self.tool_view.is_none()
             {

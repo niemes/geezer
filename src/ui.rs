@@ -618,6 +618,97 @@ fn welcome_lines(th: &Theme, width: usize, height: usize) -> Vec<Line<'static>> 
     lines
 }
 
+/// Nettoie un message utilisateur rejoué : retire le préfixe `Subagent ID: …`
+/// injecté par goose pour les sous-agents et les blocs `<turn-context>` (bruit
+/// du harnais). Renvoie `None` si le message n'était que du bruit.
+pub fn tidy_user_text(raw: &str) -> Option<String> {
+    let mut text = raw.to_string();
+    if let Some(rest) = text.strip_prefix("Subagent ID:") {
+        match rest.find('\n') {
+            Some(pos) => text = rest[pos + 1..].trim_start_matches('\n').to_string(),
+            None => text.clear(),
+        }
+    }
+    loop {
+        let Some(start) = text.find("<turn-context>") else { break };
+        let Some(rel_end) = text[start..].find("</turn-context>") else { break };
+        let end = start + rel_end + "</turn-context>".len();
+        let mut next = String::with_capacity(text.len());
+        next.push_str(text[..start].trim_end());
+        let rest = text[end..].trim_start_matches('\n');
+        if !next.is_empty() && !rest.is_empty() {
+            next.push('\n');
+        }
+        next.push_str(rest);
+        text = next;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Déballe le résultat final d'un sous-agent (`{"summary": "…"}`) pour l'afficher
+/// comme une réponse normale plutôt que comme du JSON brut. Gère aussi le cas
+/// partiel pendant le streaming.
+pub fn tidy_assistant_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return raw.to_string();
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = v.as_object() {
+            if obj.len() == 1 {
+                if let Some(s) = obj.get("summary").and_then(|x| x.as_str()) {
+                    return s.to_string();
+                }
+            }
+        }
+        return raw.to_string();
+    }
+    // JSON incomplet (en cours de streaming) : on retire l'emballage au vol
+    let Some(body) = summary_wrapper_body(trimmed) else {
+        return raw.to_string();
+    };
+    let body = body.strip_suffix("\"}").unwrap_or(body);
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(ch) => out.push(ch),
+                    None => {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+fn summary_wrapper_body(t: &str) -> Option<&str> {
+    let rest = t.strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"summary\"")?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    rest.strip_prefix('"')
+}
+
 fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
     let th = &app.theme;
     let base = Style::default().fg(th.text);
@@ -634,10 +725,14 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
                 ));
             }
             Role::User => {
+                // retire le bruit du harnais (préfixe « Subagent ID: … », blocs <turn-context>)
+                let Some(text) = tidy_user_text(&m.text) else {
+                    continue;
+                };
                 out.push((mi, Line::from("")));
                 let mut spans = vec![Span::styled("❯ ", bold(th.aqua))];
                 spans.extend(inline_spans(
-                    &m.text,
+                    &text,
                     th,
                     Style::default().fg(th.text).add_modifier(Modifier::BOLD),
                 ));
@@ -645,7 +740,8 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
             }
             Role::Assistant => {
                 out.push((mi, Line::from("")));
-                let raw_lines: Vec<&str> = m.text.split('\n').collect();
+                let text = tidy_assistant_text(&m.text);
+                let raw_lines: Vec<&str> = text.split('\n').collect();
                 let last_raw = raw_lines.len().saturating_sub(1);
                 let mut in_code = false;
                 for (i, raw) in raw_lines.iter().enumerate() {
@@ -1077,6 +1173,7 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
         format!(" ↑ scrolled {} lines ", app.scroll_back)
     };
     app.subagent_back_hit = None;
+    app.chat_counter = None;
     let title = if let Some(f) = &app.subagent_focus {
         let state = match app.focused_subagent().map(|a| a.status) {
             Some(SubAgentStatus::Running) => format!(" {} ", spinner(app.tick)),
@@ -1111,7 +1208,7 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     // Pas de cadre autour de la conversation : le titre reste sur la première
     // ligne (état de suivi à droite) et l'indicateur de position sur la
     // dernière, le transcript garde la même hauteur que sous l'ancien cadre.
-    let (head, inner, foot) = if area.height >= 3 {
+    let (head, inner, _foot) = if area.height >= 3 {
         (
             Rect {
                 x: area.x,
@@ -1213,20 +1310,13 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     let paragraph = Paragraph::new(lines).scroll((off as u16, 0));
     frame.render_widget(paragraph, inner);
 
-    // léger indicateur de position en bas à gauche du bloc
-    if total > view && foot.height > 0 {
-        let pos = format!(" {} / {} lines ", off + view, total);
-        let r = Rect {
-            width: (UnicodeWidthStr::width(pos.as_str()) as u16).min(foot.width),
-            ..foot
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(pos, dim(th.overlay0)))).style(
-                Style::default().bg(th.bg),
-            ),
-            r,
-        );
-    }
+    // indicateur de position : plus en bas à gauche, il est repris par
+    // `draw_input` à droite de la bordure haute du panneau MESSAGE.
+    app.chat_counter = if total > view {
+        Some(format!("{} / {}", off + view, total))
+    } else {
+        None
+    };
 }
 
 fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1522,6 +1612,77 @@ fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Hauteur de la carte QUEUE : 0 si la file est vide, sinon 3 lignes
+/// (bordure + prochain message) ou 4 s'il y a d'autres messages derrière.
+fn queue_height(app: &App, avail: u16) -> u16 {
+    if app.queue.is_empty() {
+        return 0;
+    }
+    let h = if app.queue.len() > 1 { 4 } else { 3 };
+    h.min(avail.saturating_sub(2))
+}
+
+/// Carte compacte montrant le prochain message en file d'attente (celui qui
+/// partira dès que goose — ou le sous-agent — aura fini son tour en cours).
+fn draw_queue(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let n = app.queue.len();
+    let mut left = vec![
+        Span::styled(" ⏳ ", dim(th.yellow)),
+        Span::styled("QUEUE", bold(th.text)),
+    ];
+    if let Some(f) = &app.subagent_focus {
+        left.push(Span::styled(
+            format!(" → sub-agent #{}", truncate(&f.id, 16)),
+            dim(th.yellow),
+        ));
+    }
+    left.push(Span::styled(" ", Style::default()));
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.yellow))
+        .title(Line::from(left))
+        .title(
+            Line::from(Span::styled(
+                format!(" {} queued ", n),
+                dim(th.subtext0),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    let cw = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(next) = app.queue.front() {
+        let first = next.lines().next().unwrap_or("").trim();
+        let room = cw.saturating_sub(4);
+        let cut = first.chars().count() > room;
+        let shown = if cut { truncate(first, room) } else { first.to_string() };
+        let mut spans = vec![
+            Span::styled(" ❯ ", bold(th.aqua)),
+            Span::styled(
+                format!("{:<width$}", shown, width = room),
+                Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !cut && next.lines().count() > 1 {
+            // message sur plusieurs lignes : suite dans le panneau, pas dans la file
+            spans.push(Span::styled(" …", dim(th.overlay0)));
+        }
+        lines.push(Line::from(spans));
+        if n > 1 && inner.height > 1 {
+            lines.push(Line::from(vec![
+                Span::styled("   ", Style::default()),
+                Span::styled(
+                    format!("+{} more queued · sent automatically once the current turn ends", n - 1),
+                    dim(th.overlay0),
+                ),
+            ]));
+        }
+    }
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
     let sub_focus = app.subagent_focus.as_ref();
@@ -1582,6 +1743,11 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
                 Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
             ),
         ];
+        if let Some(c) = &app.chat_counter {
+            block = block.title(
+                Line::from(Span::styled(format!(" {c} lines "), dim(th.overlay0))).right_aligned(),
+            );
+        }
         frame.render_widget(block, area);
         frame.render_widget(Paragraph::new(Line::from(spans)), inner);
         return if app.live { Some((inner.x + 2, inner.y)) } else { None };
@@ -1626,11 +1792,20 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     };
     let scroll = scroll.min(lines.len().saturating_sub(max_rows));
     let total = lines.len();
+    // Bordure haute, à droite : position dans l'input (si défilant) puis
+    // compteur de lignes du transcript (« 42 / 120 lines »).
+    let mut right_parts: Vec<String> = Vec::new();
     if total > max_rows {
         let end = (scroll + max_rows).min(total);
+        right_parts.push(format!("{}–{}/{}", scroll + 1, end, total));
+    }
+    if let Some(c) = &app.chat_counter {
+        right_parts.push(c.clone());
+    }
+    if !right_parts.is_empty() {
         block = block.title(
             Line::from(Span::styled(
-                format!(" {}–{}/{} lines ", scroll + 1, end, total),
+                format!(" {} lines ", right_parts.join(" · ")),
                 dim(th.overlay0),
             ))
             .right_aligned(),
@@ -2033,11 +2208,26 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     let input_lines = input_line_count(app, main_rect.width.saturating_sub(4));
     let input_h = (2 + input_lines).min(main_rect.height.saturating_sub(1));
-    let main_rows = Layout::vertical([Constraint::Min(1), Constraint::Length(input_h)]).split(main_rect);
+    // carte QUEUE (messages tapés pendant que goose est occupé), juste au-dessus
+    // de l'input : visible seulement quand la file n'est pas vide.
+    let queue_h = queue_height(app, main_rect.height);
+    let mut main_cons = vec![Constraint::Min(1)];
+    if queue_h > 0 {
+        main_cons.push(Constraint::Length(queue_h));
+    }
+    main_cons.push(Constraint::Length(input_h));
+    let main_rows = Layout::vertical(main_cons).split(main_rect);
     let chat_area = main_rows[0];
-    let input_area = main_rows[1];
+    let (queue_area, input_area) = if queue_h > 0 {
+        (Some(main_rows[1]), main_rows[2])
+    } else {
+        (None, main_rows[1])
+    };
 
     draw_chat(frame, chat_area, app);
+    if let Some(qa) = queue_area {
+        draw_queue(frame, qa, app);
+    }
 
     // surbrillance de la sélection souris dans la conversation
     if let Some(sel) = app.sel {
@@ -2513,5 +2703,122 @@ mod tests {
             .proc_hit
             .iter()
             .any(|(_, t)| matches!(t, ProcTarget::SubAgent(id) if id == "20261224_70")));
+    }
+
+    #[test]
+    fn subagent_transcript_hides_harness_noise_and_json_wrap() {
+        let th = Theme::terminal();
+        let mut app = App::new(th, true, false, DotStyle::Mix);
+        app.msgs = vec![
+            Msg {
+                role: Role::User,
+                text: "Subagent ID: 20261224_81\n\nTâche de test : attendre".into(),
+                tool: None,
+                streaming: false,
+            },
+            Msg {
+                role: Role::User,
+                text: "<turn-context>\n<current-time>2026-12-24 05:03:00 +02:00</current-time>\n</turn-context>".into(),
+                tool: None,
+                streaming: false,
+            },
+            Msg {
+                role: Role::Tool,
+                text: String::new(),
+                tool: Some(ToolInfo {
+                    id: "t1".into(),
+                    ext: "tool".into(),
+                    name: "final_output".into(),
+                    args: "sous-agent réveillé et prêt".into(),
+                    output: Vec::new(),
+                    status: ToolStatus::Done,
+                    started_tick: 0,
+                    eta_ticks: 0,
+                    duration_ms: 0,
+                }),
+                streaming: false,
+            },
+            Msg {
+                role: Role::Assistant,
+                text: "{\"summary\":\"sous-agent réveillé et prêt\"}".into(),
+                tool: None,
+                streaming: false,
+            },
+        ];
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for row in 0..40 {
+            for col in 0..120 {
+                screen.push_str(buf.cell((col, row)).unwrap().symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(!screen.contains("Subagent ID:"), "harness prefix leaked:\n{screen}");
+        assert!(!screen.contains("turn-context"), "turn-context leaked:\n{screen}");
+        assert!(!screen.contains("{\"summary\""), "raw JSON summary leaked:\n{screen}");
+        assert!(screen.contains("Tâche de test : attendre"), "task text missing:\n{screen}");
+        assert!(screen.contains("sous-agent réveillé et prêt"), "summary missing:\n{screen}");
+    }
+
+    #[test]
+    fn queue_is_visible_and_line_counter_sits_on_input_border() {
+        let th = Theme::terminal();
+        let mut app = App::new(th, true, true, DotStyle::Mix);
+        app.live = false;
+        // un long transcript pour que le compteur de lignes soit affiché
+        app.msgs = (0..80)
+            .map(|i| Msg {
+                role: Role::Assistant,
+                text: format!("message {i}"),
+                tool: None,
+                streaming: false,
+            })
+            .collect();
+        app.queue.push_back("next queued message".into());
+        app.queue.push_back("second one".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..40)
+            .map(|row| {
+                (0..120)
+                    .map(|col| buf.cell((col, row)).unwrap().symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        let screen = rows.join("\n");
+
+        let queue_row = rows.iter().position(|r| r.contains("QUEUE")).expect("queue card missing");
+        let input_row = rows
+            .iter()
+            .position(|r| r.contains("MESSAGE") && r.contains("lines"))
+            .expect("line counter must sit on the input's top border");
+        assert!(rows[queue_row].contains("2 queued"), "queue count missing:\n{screen}");
+        assert!(rows[queue_row + 1].contains("next queued message"), "next message missing:\n{screen}");
+        assert!(rows[queue_row + 2].contains("+1 more queued"), "follow-up count missing:\n{screen}");
+        assert!(input_row > queue_row + 2, "queue card must sit above the input");
+        // le compteur de lignes est bien sur la bordure haute de l'input, à droite
+        assert!(rows[input_row].contains(" / 160 lines"), "line counter missing on input border:\n{screen}");
+        let col_counter = rows[input_row].find("lines").unwrap();
+        assert!(col_counter > 80, "line counter should be right-aligned:\n{}", rows[input_row]);
+        // ... et plus en bas à gauche du panneau de conversation
+        let foot = &rows[input_row - 1];
+        assert!(!foot.contains("lines"), "old bottom-left counter still rendered:\n{foot}");
+    }
+
+    #[test]
+    fn tidy_assistant_text_unwraps_summary() {
+        assert_eq!(
+            tidy_assistant_text("{\"summary\":\"salut\\nça va ?\"}"),
+            "salut\nça va ?"
+        );
+        // en cours de streaming : l'emballage disparaît au vol
+        assert_eq!(tidy_assistant_text("{\"summary\":\"salut\\nça"), "salut\nça");
+        assert_eq!(tidy_assistant_text("texte normal"), "texte normal");
+        assert_eq!(tidy_assistant_text("{\"a\":1}"), "{\"a\":1}");
     }
 }

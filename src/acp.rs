@@ -156,6 +156,45 @@ fn s(v: &Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
+/// Transforme le `rawInput` d'un tool_call en texte lisible pour le transcript :
+/// - `{"command": "..."}` → la commande seule
+/// - `{"summary": "..."}` (final_output des sous-agents) → le résumé, sans JSON
+/// - autre objet → `clé: valeur` par ligne, chaînes déballées
+/// - vide / nul → `None`
+fn pretty_raw_input(raw: &Value) -> Option<String> {
+    match raw {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Object(map) if map.is_empty() => None,
+        Value::Object(map) => {
+            if let Some(c) = map.get("command").and_then(|v| v.as_str()) {
+                return Some(c.to_string());
+            }
+            if map.len() == 1 {
+                if let Some(s) = map.get("summary").and_then(|v| v.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+            let mut lines = Vec::new();
+            for (k, v) in map {
+                let val = match v {
+                    Value::Null => continue,
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                lines.push(format!("{k}: {val}"));
+            }
+            if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n"))
+            }
+        }
+        other => Some(other.to_string()),
+    }
+}
+
 fn parse_update(update: &Value, ev_tx: &Sender<AcpEvent>) {
     let kind = s(update, "sessionUpdate");
     match kind.as_str() {
@@ -203,19 +242,7 @@ fn parse_update(update: &Value, ev_tx: &Sender<AcpEvent>) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("call")
                 .to_string();
-            let command = update
-                .pointer("/rawInput/command")
-                .and_then(|c| c.as_str())
-                .map(|c| c.to_string())
-                .or_else(|| {
-                    update.get("rawInput").and_then(|r| {
-                        if r.is_null() || r.as_object().map(|o| o.is_empty()).unwrap_or(false) {
-                            None
-                        } else {
-                            Some(r.to_string())
-                        }
-                    })
-                });
+            let command = update.get("rawInput").and_then(pretty_raw_input);
             let _ = ev_tx.send(AcpEvent::ToolCall {
                 id,
                 title,
@@ -662,18 +689,8 @@ fn protocol_loop(
                                 .unwrap_or("")
                                 .to_string();
                             let command = v
-                                .pointer("/params/toolCall/rawInput/command")
-                                .and_then(|c| c.as_str())
-                                .map(|c| c.to_string())
-                                .or_else(|| {
-                                    v.pointer("/params/toolCall/rawInput").and_then(|r| {
-                                        if r.is_null() {
-                                            None
-                                        } else {
-                                            Some(r.to_string())
-                                        }
-                                    })
-                                });
+                                .pointer("/params/toolCall/rawInput")
+                                .and_then(pretty_raw_input);
                             let mut options = Vec::new();
                             if let Some(arr) =
                                 v.pointer("/params/options").and_then(|o| o.as_array())
@@ -1126,4 +1143,28 @@ pub fn kill_shell_processes(command: &str) -> usize {
         });
     }
     killed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pretty_raw_input_is_human_readable() {
+        assert_eq!(
+            pretty_raw_input(&json!({"command": "sleep 180", "timeout_secs": 200})).as_deref(),
+            Some("sleep 180")
+        );
+        assert_eq!(
+            pretty_raw_input(&json!({"summary": "sous-agent réveillé et prêt"})).as_deref(),
+            Some("sous-agent réveillé et prêt")
+        );
+        assert_eq!(
+            pretty_raw_input(&json!({"path": "src/ui.rs", "limit": 20})).as_deref(),
+            Some("path: src/ui.rs\nlimit: 20")
+        );
+        assert_eq!(pretty_raw_input(&json!(null)), None);
+        assert_eq!(pretty_raw_input(&json!({})), None);
+    }
 }

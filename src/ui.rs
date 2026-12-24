@@ -1038,53 +1038,6 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_throughput(frame: &mut Frame, area: Rect, app: &App) {
-    let th = &app.theme;
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(dim(th.border))
-        .title(Line::from(vec![
-            Span::styled(" ∿ ", dim(th.green)),
-            Span::styled("DÉBIT · TOKENS/S", bold(th.text)),
-        ]));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let hist = &app.tok_hist;
-    let peak = hist.iter().copied().max().unwrap_or(0);
-    let avg = if hist.is_empty() {
-        0
-    } else {
-        hist.iter().sum::<u64>() / hist.len() as u64
-    };
-
-    let spark_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: inner.height.saturating_sub(1),
-    };
-    draw_spark(frame, spark_area, hist, 80, th, app.style, th.bg);
-
-    let info = Line::from(vec![
-        Span::styled(" pic ", dim(th.subtext0)),
-        Span::styled(peak.to_string(), bold(th.yellow)),
-        Span::styled(" · moy ", dim(th.subtext0)),
-        Span::styled(avg.to_string(), dim(th.subtext1)),
-        Span::styled(" · now ", dim(th.subtext0)),
-        Span::styled(format!("{} tok/s", app.tok_now), bold(th.green)),
-    ]);
-    frame.render_widget(
-        Paragraph::new(info),
-        Rect {
-            x: inner.x,
-            y: inner.y + inner.height.saturating_sub(1),
-            width: inner.width,
-            height: 1,
-        },
-    );
-}
-
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
     let border_col = if app.pending_permission().is_some() {
@@ -1551,7 +1504,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Min(4),
         Constraint::Length(7),
         Constraint::Length(9),
-        Constraint::Length(6),
     ])
     .split(cols[1]);
     draw_header(frame, right[0], app);
@@ -1559,7 +1511,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_activity(frame, right[2], app);
     draw_helix(frame, right[3], app);
     draw_session_panel(frame, right[4], app);
-    draw_throughput(frame, right[5], app);
 
     // surbrillance de la sélection souris dans la conversation
     if let Some(sel) = app.sel {

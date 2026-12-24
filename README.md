@@ -137,9 +137,8 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 │                                              │ SESSION             │
 │                                              │  titre, id, tours   │
 │                                              │  SESSIONS ▸ clic    │
-│                                              ├─────────────────────┤
-│                                              │ débit tok/s         │
-├──────────────────────────────────────────────┴─────────────────────┤
+│                                              └─────────────────────┤
+├────────────────────────────────────────────────────────────────────┤
 │ ◆ MODÈLE … provider · think · EFFORT · CONTEXTE [gauge] · MODE · EXT│
 │ ⎇ GIT branche · repo · ±fichiers +/− · dernier commit               │
 │ ✎ MESSAGE  ❯ …curseur…                              popup /commandes│

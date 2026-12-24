@@ -1387,7 +1387,7 @@ fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, app: &App, counter_right: u16) -> Option<(u16, u16)> {
+fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
     let border_col = if app.pending_permission().is_some() {
         th.yellow
@@ -1405,8 +1405,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, counter_right: u16) -> O
         Span::styled(" ", Style::default()),
     ];
 
-    let left_w = spans_width(&left) as u16;
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
         .title(Line::from(left));
@@ -1466,25 +1465,17 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, counter_right: u16) -> O
     };
     let scroll = scroll.min(lines.len().saturating_sub(max_rows));
     let total = lines.len();
-    let counter = if total > max_rows {
+    if total > max_rows {
         let end = (scroll + max_rows).min(total);
-        Some(format!(" {}–{}/{} lines ", scroll + 1, end, total))
-    } else {
-        None
-    };
-    frame.render_widget(block, area);
-    if let Some(text) = counter {
-        let tw = UnicodeWidthStr::width(text.as_str()) as u16;
-        let min_x = area.x + left_w;
-        let x = counter_right.saturating_sub(tw).max(min_x);
-        if x + tw <= counter_right {
-            let r = Rect { x, y: area.y, width: tw, height: 1 };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(text, dim(th.overlay0)))),
-                r,
-            );
-        }
+        block = block.title(
+            Line::from(Span::styled(
+                format!(" {}–{}/{} lines ", scroll + 1, end, total),
+                dim(th.overlay0),
+            ))
+            .right_aligned(),
+        );
     }
+    frame.render_widget(block, area);
 
     let mut out_lines: Vec<Line<'static>> = Vec::new();
     for (i, chars) in lines.iter().enumerate().skip(scroll).take(max_rows) {
@@ -1849,67 +1840,46 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // fond global
     frame.render_widget(Block::default().style(Style::default().bg(th.bg)), area);
 
-    let input_lines = input_line_count(app, area.width.saturating_sub(4));
-    let input_h = (2 + input_lines).min(area.height.saturating_sub(1)); // bordures + lignes wrappées
-
-    // Le bloc MESSAGE reste pleine largeur, mais sa bordure du haut partage sa
-    // ligne avec le bas de la carte MODEL : le body (chat + sidebar) descend
-    // donc d'une ligne dans la zone du message.
-    let footer_y = area.y + area.height.saturating_sub(1);
-    let input_y = footer_y.saturating_sub(input_h);
-    let input_area = Rect {
-        x: area.x,
-        y: input_y,
-        width: area.width,
-        height: input_h,
-    };
-    let footer = Rect {
-        x: area.x,
-        y: footer_y,
-        width: area.width,
-        height: 1,
-    };
-    let body = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: input_y.saturating_add(1).saturating_sub(area.y),
-    };
-    // le chat s'arrête avant la ligne de bordure du message
-    let chat_body = Rect {
-        height: body.height.saturating_sub(1),
-        ..body
-    };
+    // Footer pleine largeur en bas. Au-dessus : panneau principal à gauche
+    // (conversation + input MESSAGE à sa largeur), espace d'une colonne, puis
+    // la sidebar à droite sur toute la hauteur.
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
+    let content = rows[0];
+    let footer = rows[1];
 
     let cols = if app.sidebar_hidden {
         // Alt+B : sidebar masquée, la conversation prend toute la largeur
         app.sessions_hit.clear();
         app.proc_hit.clear();
-        draw_chat(frame, chat_body, app);
         None
     } else {
-        let cols = Layout::horizontal([Constraint::Min(50), Constraint::Length(36)]).split(body);
-        let chat_col = Rect {
-            height: cols[0].height.saturating_sub(1),
-            ..cols[0]
-        };
-        draw_chat(frame, chat_col, app);
-        Some(cols)
+        Some(
+            Layout::horizontal([
+                Constraint::Min(50),
+                Constraint::Length(1),
+                Constraint::Length(36),
+            ])
+            .split(content),
+        )
     };
+    let main_rect = match &cols {
+        Some(c) => c[0],
+        None => content,
+    };
+    let input_lines = input_line_count(app, main_rect.width.saturating_sub(4));
+    let input_h = (2 + input_lines).min(main_rect.height.saturating_sub(1));
+    let main_rows = Layout::vertical([Constraint::Min(1), Constraint::Length(input_h)]).split(main_rect);
+    let chat_area = main_rows[0];
+    let input_area = main_rows[1];
+
+    draw_chat(frame, chat_area, app);
 
     // surbrillance de la sélection souris dans la conversation
     if let Some(sel) = app.sel {
         highlight_selection(frame, app, sel);
     }
 
-    // Le message est dessiné avant la sidebar pour que le bas de la carte
-    // MODEL recouvre le bout droit de sa bordure du haut (qui s'arrête donc
-    // juste avant la carte).
-    let counter_right = match &cols {
-        Some(cols) => cols[1].x,
-        None => area.x + area.width,
-    };
-    let cursor = draw_input(frame, input_area, app, counter_right);
+    let cursor = draw_input(frame, input_area, app);
 
     if let Some(cols) = cols {
         // Hauteurs fixes pour toutes les cartes de la sidebar (5 lignes de
@@ -1923,7 +1893,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Constraint::Min(6),
             Constraint::Length(5),
         ])
-        .split(cols[1]);
+        .split(cols[2]);
         draw_header(frame, right[0], app);
         draw_processes(frame, right[1], app);
         draw_activity(frame, right[2], app);
@@ -2307,7 +2277,7 @@ mod tests {
         let mut cur = None;
         terminal
             .draw(|f| {
-                cur = draw_input(f, area, &app, area.x + area.width);
+                cur = draw_input(f, area, &app);
             })
             .unwrap();
 

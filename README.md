@@ -139,9 +139,8 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 │                                              │  SESSIONS ▸ clic    │
 │                                              └─────────────────────┤
 ├────────────────────────────────────────────────────────────────────┤
-│ ◆ MODÈLE … provider · think · EFFORT · CONTEXTE [gauge] · MODE · EXT│
-│ ⎇ GIT branche · repo · ±fichiers +/− · dernier commit               │
-│ ✎ MESSAGE  ❯ …curseur…                              popup /commandes│
+│ ✎ MESSAGE  ⎇ GIT …            ◆ MODÈLE … (dans le titre de la boîte)│
+│ ❯ …curseur…                                          popup /commandes│
 ├────────────────────────────────────────────────────────────────────┤
 │ footer : raccourcis + session/provider/modèle                      │
 └────────────────────────────────────────────────────────────────────┘

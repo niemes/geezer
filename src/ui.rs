@@ -246,6 +246,71 @@ fn box_row(mut spans: Vec<Span<'static>>, border: Color, w: usize, _th: &Theme) 
 fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'static>> {
     let w = width.max(36);
     let pending = app.tool_pending_permission(&t.id);
+    let active = pending || t.status == ToolStatus::Running;
+    let cw = w.saturating_sub(4);
+
+    // Outil terminé / en erreur : pas de cadre, lignes sobres.
+    // Seul l'outil en cours (ou en attente de permission) garde une bordure.
+    if !active {
+        let mut out: Vec<Line<'static>> = Vec::new();
+        let (glyph, gcol, status_txt) = match t.status {
+            ToolStatus::Error => ("✗", th.red, " · erreur".to_string()),
+            _ => (
+                "✓",
+                th.green,
+                if t.duration_ms == 0 {
+                    String::new()
+                } else {
+                    format!(" · {:.1}s", t.duration_ms as f32 / 1000.0)
+                },
+            ),
+        };
+        let mut head = vec![
+            Span::styled(format!(" {} ", glyph), dim(gcol)),
+            Span::styled(format!("{} · {}", t.ext, t.name), dim(th.subtext0)),
+        ];
+        if !status_txt.is_empty() {
+            head.push(Span::styled(status_txt, dim(th.subtext1)));
+        }
+        out.push(Line::from(head));
+
+        let cmd_lines = wrap_text(&format!("❯ {}", t.args), cw, 3);
+        for cl in cmd_lines {
+            out.push(Line::from(vec![
+                Span::styled("   ", Style::default()),
+                Span::styled(fit(&cl, cw), dim(th.aqua)),
+            ]));
+        }
+
+        let max_preview = 6usize;
+        let wrapped_out: Vec<String> = t
+            .output
+            .iter()
+            .flat_map(|l| wrap_text(l, cw, usize::MAX))
+            .collect();
+        let hidden = wrapped_out.len().saturating_sub(max_preview);
+        for line in &wrapped_out[hidden..] {
+            out.push(Line::from(vec![
+                Span::styled("   ", Style::default()),
+                Span::styled(fit(line, cw), dim(th.subtext1)),
+            ]));
+        }
+        if hidden > 0 {
+            out.push(Line::from(vec![
+                Span::styled("   ", Style::default()),
+                Span::styled(
+                    format!(
+                        "… +{} ligne{} · clic ou Ctrl+O pour tout voir",
+                        hidden,
+                        if hidden > 1 { "s" } else { "" }
+                    ),
+                    dim(th.overlay0),
+                ),
+            ]));
+        }
+        return out;
+    }
+
     let (border, status_txt) = if pending {
         (th.yellow, "⏸ permission".to_string())
     } else {
@@ -290,7 +355,6 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
         Span::styled(suffix, bold(border)),
     ]));
 
-    let cw = w.saturating_sub(4);
     // commande / arguments (sur plusieurs lignes si nécessaire, max 3)
     let cmd_lines = wrap_text(&format!("❯ {}", t.args), cw, 3);
     for (i, cl) in cmd_lines.iter().enumerate() {
@@ -298,7 +362,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
         out.push(box_row(
             vec![Span::styled(
                 fit(&format!("{prefix}{cl}"), cw),
-                dim(th.orange),
+                dim(th.aqua),
             )],
             border,
             w,
@@ -421,7 +485,7 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
             }
             Role::User => {
                 out.push((mi, Line::from("")));
-                let mut spans = vec![Span::styled("❯ ", bold(th.orange))];
+                let mut spans = vec![Span::styled("❯ ", bold(th.aqua))];
                 spans.extend(inline_spans(
                     &m.text,
                     th,
@@ -707,7 +771,8 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_model_line(frame: &mut Frame, area: Rect, app: &App) {
+/// Contenu de la ligne MODÈLE (affiché à droite dans le titre de la boîte MESSAGE).
+fn model_spans(app: &App) -> Vec<Span<'static>> {
     let th = &app.theme;
     let think = if app.thinking_enabled {
         format!("think {}", fmt_tok(app.thinking_tokens))
@@ -760,10 +825,11 @@ fn draw_model_line(frame: &mut Frame, area: Rect, app: &App) {
             dim(if on { th.green } else { th.overlay0 }),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    spans
 }
 
-fn draw_git_line(frame: &mut Frame, area: Rect, app: &App) {
+/// Contenu de la ligne GIT (affiché à gauche dans le titre de la boîte MESSAGE).
+fn git_spans(app: &App) -> Vec<Span<'static>> {
     let th = &app.theme;
     let g = &app.git;
     let mut spans: Vec<Span<'static>> = sec_spans(th, "⎇ GIT ");
@@ -789,8 +855,53 @@ fn draw_git_line(frame: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(" · propre", dim(th.green)));
     }
     let commit = if g.commit.is_empty() { "aucun commit" } else { &g.commit };
-    spans.push(Span::styled(format!("  {}", truncate(commit, 60)), dim(th.subtext0)));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    spans.push(Span::styled(format!("  {}", truncate(commit, 24)), dim(th.subtext0)));
+    spans
+}
+
+fn spans_width(spans: &[Span<'static>]) -> usize {
+    spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum()
+}
+
+/// Coupe une liste de spans pour tenir dans `max` colonnes (ajoute « … »).
+fn clip_spans(spans: Vec<Span<'static>>, max: usize, th: &Theme) -> Vec<Span<'static>> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for sp in spans {
+        let w = UnicodeWidthStr::width(sp.content.as_ref());
+        if used + w <= max {
+            used += w;
+            out.push(sp);
+        } else {
+            let avail = max.saturating_sub(used);
+            if avail > 1 {
+                let mut s = String::new();
+                let mut uw = 0usize;
+                for ch in sp.content.chars() {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(1);
+                    if uw + cw > avail - 1 {
+                        break;
+                    }
+                    s.push(ch);
+                    uw += cw;
+                }
+                if !s.is_empty() {
+                    out.push(Span::styled(s, sp.style));
+                }
+                out.push(Span::styled("…", dim(th.overlay0)));
+            } else if avail == 1 {
+                out.push(Span::styled("…", dim(th.overlay0)));
+            }
+            break;
+        }
+    }
+    out
 }
 
 fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1061,14 +1172,41 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · glisser copier · Ctrl+O outils · Ctrl+X stop "
     };
-    let block = Block::bordered()
+    // Titre de la boîte : « ✎ MESSAGE  ⎇ GIT … » à gauche, « ◆ MODÈLE … » à droite.
+    let width = area.width as usize;
+    let mut left = vec![
+        Span::styled(" ✎ ", bold(th.aqua)),
+        Span::styled("MESSAGE", bold(th.text)),
+        Span::styled("  ", Style::default()),
+    ];
+    let left_w = spans_width(&left);
+    let git = git_spans(app);
+    let model = model_spans(app);
+    // le modèle prend la droite (max ~55% de la largeur), le git garde la place à gauche
+    let max_model = spans_width(&model)
+        .min(width.saturating_sub(left_w + 24))
+        .min(width.saturating_mul(55) / 100);
+    let right = if spans_width(&model) > max_model {
+        clip_spans(model, max_model, th)
+    } else {
+        model
+    };
+    let right_w = spans_width(&right);
+    let max_git = width.saturating_sub(left_w + right_w + 2);
+    let git = if spans_width(&git) > max_git {
+        clip_spans(git, max_git, th)
+    } else {
+        git
+    };
+    left.extend(git);
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
-        .title(Line::from(vec![
-            Span::styled(" ✎ ", bold(th.aqua)),
-            Span::styled("MESSAGE", bold(th.text)),
-        ]))
+        .title(Line::from(left))
         .title_bottom(Line::from(Span::styled(hint, dim(th.overlay0))).right_aligned());
+    if !right.is_empty() {
+        block = block.title(Line::from(right).right_aligned());
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1076,7 +1214,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
 
     if app.input.is_empty() {
         let spans = vec![
-            Span::styled("❯ ", bold(th.orange)),
+            Span::styled("❯ ", bold(th.aqua)),
             Span::styled(
                 if app.real && acp_embedded() { "Écris un message à goose… (goose embarqué)" } else if app.real { "Écris un message à goose… (goose acp)" } else { "Écris un message à goose…" },
                 Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
@@ -1119,7 +1257,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let mut out_lines: Vec<Line<'static>> = Vec::new();
     for (i, chars) in lines.iter().take(max_rows).enumerate() {
         let prefix = if i == 0 {
-            Span::styled("❯ ", bold(th.orange))
+            Span::styled("❯ ", bold(th.aqua))
         } else {
             Span::styled("  ", Style::default())
         };
@@ -1338,7 +1476,7 @@ fn draw_tool_overlay(frame: &mut Frame, app: &App) {
         lines.push(Line::from(vec![Span::styled(
             if i == 0 { String::new() } else { String::new() },
             Style::default(),
-        ), Span::styled(cl.clone(), bold(th.orange))]));
+        ), Span::styled(cl.clone(), bold(th.aqua))]));
     }
     lines.push(Line::from(Span::styled("─".repeat(cw), dim(th.overlay0))));
 
@@ -1483,23 +1621,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let rows = Layout::vertical([
         Constraint::Min(12),
-        Constraint::Length(1),
-        Constraint::Length(1),
         Constraint::Length(input_h),
         Constraint::Length(1),
     ])
     .split(area);
     let body = rows[0];
-    let model_line = rows[1];
-    let git_line = rows[2];
-    let input_area = rows[3];
-    let footer = rows[4];
+    let input_area = rows[1];
+    let footer = rows[2];
 
     let cols = Layout::horizontal([Constraint::Min(50), Constraint::Length(36)]).split(body);
 
     draw_chat(frame, cols[0], app);
-    draw_model_line(frame, model_line, app);
-    draw_git_line(frame, git_line, app);
 
     let n_proc = app.running_tools().len().min(5) as u16;
     let proc_h = if n_proc == 0 { 3 } else { n_proc + 3 };

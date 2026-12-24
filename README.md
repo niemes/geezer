@@ -13,7 +13,7 @@ agent que dans `goose`, juste avec cette interface.
 
 ## Fonctionnalités (POC)
 
-- hélice d'ADN animée en braille dans la sidebar (vitesse ∝ tok/s)
+- hélice d'ADN animée en braille dans le bandeau bas (vitesse ∝ tok/s)
 - cartouche modèle : effort ▰▰▰▰▱, thinking tokens, provider
 - contexte (gauge + %), git réel (branche, dirty, ±fichiers, +/−, commit), mode d'approbation
 
@@ -33,7 +33,7 @@ goose répond pour de vrai (texte en streaming, thinking, appels d'outils, permi
 
 Prérequis : `goose` dans le PATH (`~/.local/bin/goose`) et une config goose valide
 (`~/.config/goose/config.yaml`). Le cwd de geezer est le dossier d'où tu le lances :
-`cd ~/Projects/mon-projet && geezer` → goose travaille dans ce dossier (la sidebar
+`cd ~/Projects/mon-projet && geezer` → goose travaille dans ce dossier (le panneau GIT
 affiche la branche git, les modifs, le dernier commit… en vrai).
 
 ```bash
@@ -60,7 +60,7 @@ sparklines/charts en **braille** (petits points) + gauges et barres de chargemen
 - **Commandes slash** : taper `/` ouvre la popup (commandes goose + locales), `Tab` complète,
   `↑↓` navigue. Locales : `/resume`, `/model`, `/provider`, `/clear`, `/copy`, `/help`, `/quit`.
 - **`Maj+Tab`** : cycle le mode d'approbation goose (`auto → approve → smart_approve`),
-  affiché dans la sidebar (MODE).
+  affiché dans le panneau MODÈLE (MODE).
 - **`/resume`** : picker des sessions goose précédentes (titre, id, nb messages, date, cwd) ;
   la session est rechargée et tout l'historique (messages, appels d'outils) est rejoué.
 - **`/model` / `/provider`** : picker des modèles / providers disponibles sur la session
@@ -75,7 +75,7 @@ sparklines/charts en **braille** (petits points) + gauges et barres de chargemen
   dernier) → overlay plein écran avec la commande complète et **toute la sortie**,
   scrollable (`↑↓`, `PgUp/PgDn`, molette, `Home/End`), `Esc`/clic pour fermer.
   La boîte inline montre les 6 dernières lignes + `… +N lignes · clic ou Ctrl+O`.
-- **Sessions** : panneau `SESSIONS` dans la sidebar (5 récentes, cliquables) +
+- **Sessions** : panneau `SESSION` en bas à gauche (sessions récentes, cliquables) +
   `Alt+←` / `Alt+→` (input vide) pour passer d'une session à l'autre sans quitter ;
   la session courante est marquée `▸` et son historique est rejoué. Dans le picker `/resume`,
   `d`/`Suppr` supprime la session sélectionnée.
@@ -105,20 +105,25 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 ## Layout
 
 ```
-┌ sidebar (30) ─┬ transcript (flex) ────────────┬ header box ────────┐
-│ session       │ messages user/assistant       │ logo GEEZER animé  │
-│ sessions (5)  │ markdown léger + code inline  │ modèle · provider  │
-│ hélice ADN    │ boîtes d'outils encadrées     │ statut + tok/s     │
-│ contexte [██] │ (✓ terminé, ⠋ en cours + barre├────────────────────┤
-│ git / mode    │   de progression)             │ processus en cours │
-│ extensions    │ auto-scroll « suivi »         ├────────────────────┤
-│               │                               │ activité (log)     │
-│               │                               ├────────────────────┤
-│               │                               │ débit tok/s        │
-├───────────────┴───────────────────────────────┴────────────────────┤
-│ ✎ MESSAGE  ❯ …curseur…                         popup /commandes    │
-╰─────────────────────────────────────────────────────────────────────╯
- footer : version + session/provider/modèle
+┌ transcript (flex) ───────────────────────────┬ header box (36) ────┐
+│ messages user/assistant, markdown, code      │ logo GEEZER animé   │
+│ boîtes d'outils encadrées                    │ modèle · provider   │
+│ auto-scroll « suivi » / position lignes      │ statut + tok/s      │
+│                                              ├─────────────────────┤
+│                                              │ ⚙ processus (x tuer)│
+│                                              ├─────────────────────┤
+│                                              │ activité (log)      │
+│                                              ├─────────────────────┤
+│                                              │ débit tok/s         │
+├──────────────┬───────────────┬───────────────┴─┬───────────────────┤
+│ SESSION      │ HÉLIX         │ MODÈLE          │ GIT               │
+│ sessions (▸) │ hélice ADN    │ contexte · mode │ branche · diff    │
+│ clic/Alt+←→  │ flux E/S      │ extensions      │ dernier commit    │
+├──────────────┴───────────────┴─────────────────┴───────────────────┤
+│ ✎ MESSAGE  ❯ …curseur…                          popup /commandes   │
+├────────────────────────────────────────────────────────────────────┤
+│ footer : raccourcis + session/provider/modèle                      │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Animations

@@ -638,7 +638,7 @@ fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
+fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     let th = &app.theme;
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -649,55 +649,38 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         ]));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
+    if inner.width < 8 || inner.height < 2 {
+        return;
+    }
     let w = inner.width as usize;
-    let max_y = inner.y + inner.height;
-    let mut y = inner.y;
-    app.sessions_hit.clear();
+    let mut lines: Vec<Line<'static>> = Vec::new();
 
-    let put = |frame: &mut Frame, lines: Vec<Line<'static>>, y: &mut u16| {
-        if *y >= max_y {
-            return;
-        }
-        let h = (lines.len() as u16).min(max_y - *y);
-        let r = Rect {
-            x: inner.x,
-            y: *y,
-            width: inner.width,
-            height: h,
-        };
-        frame.render_widget(Paragraph::new(lines), r);
-        *y += h;
-    };
-
-    // --- SESSION courante -------------------------------------------------
-    let mut l1 = sec_spans(th, "SESSION ");
     let cur_title = if app.session_title.is_empty() {
         "geezer".to_string()
     } else {
         app.session_title.clone()
     };
-    l1.push(Span::styled(fit(&cur_title, w.saturating_sub(10)), bold(th.text)));
-    put(frame, vec![Line::from(l1)], &mut y);
-    put(
-        frame,
-        vec![Line::from(vec![
-            Span::styled(format!("  #{}", fit(&app.session, 14)), dim(th.subtext0)),
-            Span::styled(
-                format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
-                dim(th.subtext1),
-            ),
-        ])],
-        &mut y,
-    );
+    lines.push(Line::from(Span::styled(
+        format!(" {} ", fit(&cur_title, w.saturating_sub(2))),
+        bold(th.text),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(format!(" #{}", fit(&app.session, 14)), dim(th.subtext0)),
+        Span::styled(
+            format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
+            dim(th.subtext1),
+        ),
+    ]));
 
-    // --- SESSIONS (navigation) --------------------------------------------
-    let sess = app.sidebar_sessions(5);
     let mut sh = sec_spans(th, "SESSIONS ");
-    sh.push(Span::styled("Alt+←→", dim(th.overlay0)));
-    put(frame, vec![Line::from(sh)], &mut y);
+    sh.push(Span::styled("Alt+←→ · clic", dim(th.overlay0)));
+    lines.push(Line::from(sh));
+
+    let room = (inner.height as usize).saturating_sub(lines.len());
+    let sess = app.sidebar_sessions(room);
+    let mut hits: Vec<(u16, usize)> = Vec::new();
     for (i, (is_cur, title, _id)) in sess.iter().enumerate() {
-        if y >= max_y {
+        if lines.len() >= inner.height as usize {
             break;
         }
         let style = if *is_cur {
@@ -706,33 +689,43 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             Style::default().fg(th.subtext0)
         };
         let marker = if *is_cur { " ▸ " } else { "   " };
-        let line = Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled(marker.to_string(), style),
             Span::styled(fit(title, w.saturating_sub(4)), style),
-        ]);
-        put(frame, vec![line], &mut y);
-        app.sessions_hit.push((y - 1, i));
+        ]));
+        hits.push((inner.y + lines.len() as u16 - 1, i));
     }
-    put(frame, vec![Line::from("")], &mut y);
+    app.sessions_hit = hits;
+    frame.render_widget(Paragraph::new(lines), inner);
+}
 
-    // --- HELIX (hélice d'ADN animée) --------------------------------------
-    let hh = 7u16.min(max_y.saturating_sub(y));
-    if hh >= 4 {
-        draw_helix(
-            frame,
-            Rect {
-                x: inner.x,
-                y,
-                width: inner.width,
-                height: hh,
-            },
-            app,
-        );
-        y += hh;
+fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ◆ ", dim(th.yellow)),
+            Span::styled("MODÈLE", bold(th.text)),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height < 2 {
+        return;
     }
-    put(frame, vec![Line::from("")], &mut y);
+    let w = inner.width as usize;
+    let max_y = inner.y + inner.height;
+    let mut y = inner.y;
+    let put = |frame: &mut Frame, lines: Vec<Line<'static>>, y: &mut u16| {
+        if *y >= max_y {
+            return;
+        }
+        let h = (lines.len() as u16).min(max_y - *y);
+        let r = Rect { x: inner.x, y: *y, width: inner.width, height: h };
+        frame.render_widget(Paragraph::new(lines), r);
+        *y += h;
+    };
 
-    // --- MODÈLE ----------------------------------------------------------
     let think = if app.thinking_enabled {
         format!("think {}", fmt_tok(app.thinking_tokens))
     } else {
@@ -755,7 +748,6 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     put(
         frame,
         vec![
-            Line::from(sec_spans(th, "MODÈLE")),
             Line::from(Span::styled(
                 format!("  {}", fit(&app.model, w.saturating_sub(2))),
                 bold(th.yellow),
@@ -798,16 +790,70 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut y,
     );
 
-    // --- GIT --------------------------------------------------------------
-    let g = &app.git;
-    let mut g1 = sec_spans(th, "GIT ");
-    g1.push(Span::styled(format!(" {}", fit(&g.repo, 18)), bold(th.text)));
-    put(frame, vec![Line::from(g1)], &mut y);
+    // --- MODE d'approbation ----------------------------------------------
+    let mut mode_line = sec_spans(th, "MODE ");
+    mode_line.push(Span::styled(" ▸▸ ", bold(th.aqua)));
+    mode_line.push(Span::styled(
+        format!(" {} ", app.mode),
+        Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD),
+    ));
+    mode_line.push(Span::styled(" ⇥ Maj+Tab", dim(th.overlay0)));
+    put(frame, vec![Line::from(mode_line)], &mut y);
 
-    let mut g2: Vec<Span<'static>> = vec![Span::styled(
-        format!("  ⎇ {}", fit(&g.branch, 14)),
-        dim(th.purple),
-    )];
+    // --- EXTENSIONS (compact, une ligne) ---------------------------------
+    let enabled: Vec<&str> = app
+        .extensions
+        .iter()
+        .filter(|e| e.enabled)
+        .map(|e| short_ext(e.name))
+        .collect();
+    let mut ext = sec_spans(th, "EXT ");
+    ext.push(Span::styled(
+        format!("{}/{} ", enabled.len(), app.extensions.len()),
+        dim(th.subtext1),
+    ));
+    for i in 0..app.extensions.len() {
+        let on = i < enabled.len();
+        ext.push(Span::styled(
+            if on { "●" } else { "○" },
+            dim(if on { th.green } else { th.overlay0 }),
+        ));
+    }
+    put(frame, vec![Line::from(ext)], &mut y);
+}
+
+fn draw_git_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ⎇ ", dim(th.purple)),
+            Span::styled("GIT", bold(th.text)),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height < 2 {
+        return;
+    }
+    let w = inner.width as usize;
+    let max_y = inner.y + inner.height;
+    let mut y = inner.y;
+    let put = |frame: &mut Frame, lines: Vec<Line<'static>>, y: &mut u16| {
+        if *y >= max_y {
+            return;
+        }
+        let h = (lines.len() as u16).min(max_y - *y);
+        let r = Rect { x: inner.x, y: *y, width: inner.width, height: h };
+        frame.render_widget(Paragraph::new(lines), r);
+        *y += h;
+    };
+
+    let g = &app.git;
+    let mut g2: Vec<Span<'static>> = vec![
+        Span::styled(format!("  ⎇ {}", fit(&g.branch, 14)), dim(th.purple)),
+        Span::styled(format!(" · {}", fit(&g.repo, 16)), dim(th.subtext0)),
+    ];
     if g.dirty {
         g2.push(Span::styled(" ●", dim(th.yellow)));
     }
@@ -844,37 +890,20 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         ],
         &mut y,
     );
+}
 
-    // --- MODE d'approbation ----------------------------------------------
-    let mut mode_line = sec_spans(th, "MODE ");
-    mode_line.push(Span::styled(" ▸▸ ", bold(th.aqua)));
-    mode_line.push(Span::styled(
-        format!(" {} ", app.mode),
-        Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD),
-    ));
-    mode_line.push(Span::styled(" ⇥ Maj+Tab", dim(th.overlay0)));
-    put(frame, vec![Line::from(mode_line)], &mut y);
-
-    // --- EXTENSIONS (compact, une ligne) ---------------------------------
-    let enabled: Vec<&str> = app
-        .extensions
-        .iter()
-        .filter(|e| e.enabled)
-        .map(|e| short_ext(e.name))
-        .collect();
-    let mut ext = sec_spans(th, "EXT ");
-    ext.push(Span::styled(
-        format!("{}/{} ", enabled.len(), app.extensions.len()),
-        dim(th.subtext1),
-    ));
-    for i in 0..app.extensions.len() {
-        let on = i < enabled.len();
-        ext.push(Span::styled(
-            if on { "●" } else { "○" },
-            dim(if on { th.green } else { th.overlay0 }),
-        ));
-    }
-    put(frame, vec![Line::from(ext)], &mut y);
+fn draw_bottom(frame: &mut Frame, area: Rect, app: &mut App) {
+    let cols = Layout::horizontal([
+        Constraint::Length(32),
+        Constraint::Length(34),
+        Constraint::Min(30),
+        Constraint::Length(32),
+    ])
+    .split(area);
+    draw_session_panel(frame, cols[0], app);
+    draw_helix(frame, cols[1], app);
+    draw_model_panel(frame, cols[2], app);
+    draw_git_panel(frame, cols[3], app);
 }
 
 fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1612,25 +1641,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let input_lines = input_line_count(app, area.width.saturating_sub(4));
     let input_h = 2 + input_lines; // bordures + lignes wrappées
 
+    let bottom_h = 9u16.min(area.height.saturating_sub(14));
     let rows = Layout::vertical([
         Constraint::Min(12),
+        Constraint::Length(bottom_h),
         Constraint::Length(input_h),
         Constraint::Length(1),
     ])
     .split(area);
     let body = rows[0];
-    let input_area = rows[1];
-    let footer = rows[2];
+    let bottom = rows[1];
+    let input_area = rows[2];
+    let footer = rows[3];
 
-    let cols = Layout::horizontal([
-        Constraint::Length(30),
-        Constraint::Min(40),
-        Constraint::Length(36),
-    ])
-    .split(body);
+    let cols = Layout::horizontal([Constraint::Min(50), Constraint::Length(36)]).split(body);
 
-    draw_sidebar(frame, cols[0], app);
-    draw_chat(frame, cols[1], app);
+    draw_chat(frame, cols[0], app);
+    draw_bottom(frame, bottom, app);
 
     let n_proc = app.running_tools().len().min(5) as u16;
     let proc_h = if n_proc == 0 { 3 } else { n_proc + 3 };
@@ -1640,7 +1667,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Min(6),
         Constraint::Length(6),
     ])
-    .split(cols[2]);
+    .split(cols[1]);
     draw_header(frame, right[0], app);
     draw_processes(frame, right[1], app);
     draw_activity(frame, right[2], app);

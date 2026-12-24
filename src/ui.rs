@@ -638,6 +638,10 @@ fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+fn acp_embedded() -> bool {
+    crate::acp::embedded()
+}
+
 fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     let th = &app.theme;
     let block = Block::bordered()
@@ -1116,7 +1120,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
         let spans = vec![
             Span::styled("❯ ", bold(th.orange)),
             Span::styled(
-                if app.real { "Écris un message à goose… (goose acp)" } else { "Écris un message à goose…" },
+                if app.real && acp_embedded() { "Écris un message à goose… (goose embarqué)" } else if app.real { "Écris un message à goose… (goose acp)" } else { "Écris un message à goose…" },
                 Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
             ),
         ];

@@ -329,11 +329,16 @@ impl App {
             app.seed_activity();
             app.start_reply(DEMO_PROMPTS[0]);
         } else {
+            let txt = if acp::embedded() {
+                format!("connexion au moteur goose embarqué v{}…", acp::GOOSE_VERSION)
+            } else {
+                "connexion à `goose acp` (externe)…".into()
+            };
             app.activity.push(Activity {
                 tick: 0,
                 glyph: "◆",
                 accent: Accent::Aqua,
-                text: "connexion à `goose acp`…".into(),
+                text: txt,
             });
         }
         app
@@ -1428,7 +1433,11 @@ impl App {
                 self.model = info.model;
                 self.provider = info.provider;
                 self.mode = info.mode;
-                let txt = format!("connecté à goose · {} · {}", self.provider, self.model);
+                let txt = if acp::embedded() {
+                    format!("connecté à goose v{} · {} · {}", acp::GOOSE_VERSION, self.provider, self.model)
+                } else {
+                    format!("connecté à goose (externe) · {} · {}", self.provider, self.model)
+                };
                 self.activity.push(Activity {
                     tick: self.tick,
                     glyph: "◆",

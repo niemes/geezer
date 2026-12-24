@@ -10,6 +10,23 @@ crossterm = "0.29"
 unicode-width = "0.2"
 serde_json = "1"
 
+# goose embarqué : geezer est un vrai harness (le moteur goose tourne dans le
+# même binaire, pas de sous-processus `goose acp`). Pour monter de version :
+# change le tag ci-dessous puis `cargo build --release` (voir README).
+goose = { git = "https://github.com/aaif-goose/goose", tag = "v1.64.0", default-features = false, features = [
+    "legacy-charsets",
+    "rustls-tls",
+    "tree-sitter",
+    "platform-apps",
+    "chat-recall",
+    "code-mode",
+    "scheduler",
+    "online-model-meta",
+] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net"] }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
+futures = "0.3"
+
 [profile.release]
 opt-level = 2
 strip = true

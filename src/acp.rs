@@ -1,11 +1,16 @@
-//! Client ACP (Agent Client Protocol, JSON-RPC sur stdio) pour parler au vrai goose.
+//! Client ACP (Agent Client Protocol, JSON-RPC) pour parler au vrai goose.
 //!
-//! On lance `goose acp` en sous-processus et on échange :
+//! Par défaut le moteur goose est **embarqué** dans geezer : le serveur ACP de
+//! goose tourne dans notre processus (runtime tokio) et on lui parle via une
+//! paire de sockets Unix avec le même JSON-RPC que `goose acp`.
+//! `GEEZER_EXTERNAL_GOOSE=1` force l'ancien mode sous-processus `goose acp`.
+//!
+//! Messages échangés :
 //!   → initialize, session/new, session/prompt, session/cancel
 //!   ← session/update (agent_message_chunk, agent_thought_chunk, tool_call,
 //!     tool_call_update, usage_update, available_commands_update, session_info_update)
 //!   ← session/request_permission (requête serveur → on répond optionId)
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -13,6 +18,9 @@ use std::collections::HashMap;
 use std::thread;
 
 use serde_json::{Value, json};
+
+/// Version du moteur goose embarqué (doit correspondre au tag dans Cargo.toml).
+pub const GOOSE_VERSION: &str = "1.64.0";
 
 #[derive(Clone, Default)]
 pub struct ConfigState {
@@ -120,6 +128,12 @@ fn read_goose_config() -> (String, String) {
 }
 
 fn write_json(stdin: &mut impl Write, v: &Value) {
+    if let Ok(path) = std::env::var("GEEZER_ACP_TRACE") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let line = v.to_string();
+            let _ = writeln!(f, "C> {}", &line[..line.len().min(400)]);
+        }
+    }
     let _ = writeln!(stdin, "{v}");
     let _ = stdin.flush();
 }
@@ -388,301 +402,414 @@ fn parse_sessions(result: &Value) -> Vec<SessionEntry> {
     out
 }
 
-/// Démarre `goose acp` et renvoie (commandes → serveur, événements ← serveur).
+/// Vrai si le moteur goose embarqué est utilisé (défaut). `GEEZER_EXTERNAL_GOOSE=1`
+/// force l'ancien mode : sous-processus `goose acp`.
+pub fn embedded() -> bool {
+    std::env::var("GEEZER_EXTERNAL_GOOSE").ok().as_deref() != Some("1")
+}
+
+/// Démarre le moteur goose et renvoie (commandes → moteur, événements ← moteur).
 pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<AcpCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<AcpEvent>();
 
     let cwd = cwd.to_string();
     thread::spawn(move || {
-        let mut child = match Command::new("goose")
-            .arg("acp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = ev_tx.send(AcpEvent::Error(format!(
-                    "impossible de lancer `goose acp` : {e} (goose est-il dans le PATH ?)"
-                )));
-                return;
-            }
-        };
-        let mut stdin = child.stdin.take().expect("stdin");
-        let stdout = child.stdout.take().expect("stdout");
-        let session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        // id de requête → méthode (pour router les réponses)
-        let pending: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        if embedded() {
+            run_embedded(cwd, cmd_rx, ev_tx);
+        } else {
+            run_external(cwd, cmd_rx, ev_tx);
+        }
+    });
 
-        // --- reader : stdout -> AcpEvent ---
-        {
-            let ev_tx = ev_tx.clone();
-            let session_id = Arc::clone(&session_id);
-            let pending = Arc::clone(&pending);
-            thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    let Ok(line) = line else { break };
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
+    (cmd_tx, ev_rx)
+}
+
+/// Mode historique : lance `goose acp` en sous-processus.
+fn run_external(cwd: String, cmd_rx: Receiver<AcpCmd>, ev_tx: Sender<AcpEvent>) {
+    let mut child = match Command::new("goose")
+        .arg("acp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ev_tx.send(AcpEvent::Error(format!(
+                "impossible de lancer `goose acp` : {e} (goose est-il dans le PATH ?)"
+            )));
+            return;
+        }
+    };
+    let stdin = Box::new(child.stdin.take().expect("stdin")) as Box<dyn Write + Send>;
+    let stdout = Box::new(child.stdout.take().expect("stdout")) as Box<dyn Read + Send>;
+    protocol_loop(cwd, stdin, stdout, cmd_rx, ev_tx, Some(child));
+}
+
+/// Mode harness : le serveur ACP de goose (le même que `goose acp`) tourne
+/// dans le processus de geezer, sur un runtime tokio, et on lui parle via une
+/// paire de sockets Unix avec exactement le même JSON-RPC.
+fn run_embedded(cwd: String, cmd_rx: Receiver<AcpCmd>, ev_tx: Sender<AcpEvent>) {
+    let (client, server) = match std::os::unix::net::UnixStream::pair() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = ev_tx.send(AcpEvent::Error(format!("socket interne: {e}")));
+            return;
+        }
+    };
+    let writer = match client.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = ev_tx.send(AcpEvent::Error(format!("socket interne: {e}")));
+            return;
+        }
+    };
+    spawn_embedded_goose(server, ev_tx.clone());
+    let stdin = Box::new(writer) as Box<dyn Write + Send>;
+    let stdout = Box::new(client) as Box<dyn Read + Send>;
+    protocol_loop(cwd, stdin, stdout, cmd_rx, ev_tx, None);
+}
+
+/// Démarre le serveur ACP de goose embarqué (thread dédié + runtime tokio).
+fn spawn_embedded_goose(server: std::os::unix::net::UnixStream, ev_tx: Sender<AcpEvent>) {
+    let ev_tx_err = ev_tx.clone();
+    let spawned = thread::Builder::new()
+        .name("goose-embedded".into())
+        .spawn(move || {
+            use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ev_tx.send(AcpEvent::Error(format!("runtime goose: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                if let Err(e) = server.set_nonblocking(true) {
+                    let _ = ev_tx.send(AcpEvent::Error(format!("goose embarqué: {e}")));
+                    return;
+                }
+                let stream = match tokio::net::UnixStream::from_std(server) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = ev_tx.send(AcpEvent::Error(format!("goose embarqué: {e}")));
+                        return;
                     }
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
-                        continue;
-                    };
-                    if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
-                        match method {
-                            "session/update" => {
-                                if let Some(update) = v.pointer("/params/update") {
-                                    parse_update(update, &ev_tx);
-                                }
+                };
+                let (r, w) = stream.into_split();
+                let srv = goose::acp::server_factory::AcpServer::new(
+                    goose::acp::server_factory::AcpServerFactoryConfig {
+                        builtins: goose::acp::server::AcpBuiltinSelection::from_requested(Vec::new()),
+                        config_dir: goose::config::paths::Paths::config_dir(),
+                        goose_platform: goose::agents::GoosePlatform::GooseCli,
+                        additional_source_roots: Vec::new(),
+                        session_cwd: None,
+                        enable_scheduler: true,
+                    },
+                );
+                match srv.create_connection().await {
+                    Ok(conn) => {
+                        let _ = goose::acp::server::serve(conn, r.compat(), w.compat_write()).await;
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(AcpEvent::Error(format!("goose embarqué: {e}")));
+                    }
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        let _ = ev_tx_err.send(AcpEvent::Error(format!("thread goose embarqué: {e}")));
+    }
+}
+
+/// Boucle du client ACP : handshake, reader (serveur → événements), writer (commandes → serveur).
+fn protocol_loop(
+    cwd: String,
+    mut stdin: Box<dyn Write + Send>,
+    stdout: Box<dyn Read + Send>,
+    cmd_rx: Receiver<AcpCmd>,
+    ev_tx: Sender<AcpEvent>,
+    child: Option<std::process::Child>,
+) {
+    let session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // id de requête → méthode (pour router les réponses)
+    let pending: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    // --- reader : sortie serveur -> AcpEvent ---
+    {
+        let ev_tx = ev_tx.clone();
+        let session_id = Arc::clone(&session_id);
+        let pending = Arc::clone(&pending);
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if let Ok(path) = std::env::var("GEEZER_ACP_TRACE") {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = writeln!(f, "S> {}", &line[..line.len().min(400)]);
+                    }
+                }
+                if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
+                    match method {
+                        "session/update" => {
+                            if let Some(update) = v.pointer("/params/update") {
+                                parse_update(update, &ev_tx);
                             }
-                            "session/request_permission" => {
-                                let req_id = v.get("id").cloned().unwrap_or(Value::Null);
-                                let title = v
-                                    .pointer("/params/toolCall/title")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("outil")
-                                    .to_string();
-                                let tool_call_id = v
-                                    .pointer("/params/toolCall/toolCallId")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let command = v
-                                    .pointer("/params/toolCall/rawInput/command")
-                                    .and_then(|c| c.as_str())
-                                    .map(|c| c.to_string())
-                                    .or_else(|| {
-                                        v.pointer("/params/toolCall/rawInput").and_then(|r| {
-                                            if r.is_null() {
-                                                None
-                                            } else {
-                                                Some(r.to_string())
-                                            }
-                                        })
-                                    });
-                                let mut options = Vec::new();
-                                if let Some(arr) =
-                                    v.pointer("/params/options").and_then(|o| o.as_array())
-                                {
-                                    for o in arr {
-                                        options.push((
-                                            s(o, "optionId"),
-                                            s(o, "name"),
-                                            s(o, "kind"),
-                                        ));
-                                    }
-                                }
-                                let _ = ev_tx.send(AcpEvent::Permission {
-                                    id: req_id,
-                                    title,
-                                    tool_call_id,
-                                    command,
-                                    options,
+                        }
+                        "session/request_permission" => {
+                            let req_id = v.get("id").cloned().unwrap_or(Value::Null);
+                            let title = v
+                                .pointer("/params/toolCall/title")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("outil")
+                                .to_string();
+                            let tool_call_id = v
+                                .pointer("/params/toolCall/toolCallId")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let command = v
+                                .pointer("/params/toolCall/rawInput/command")
+                                .and_then(|c| c.as_str())
+                                .map(|c| c.to_string())
+                                .or_else(|| {
+                                    v.pointer("/params/toolCall/rawInput").and_then(|r| {
+                                        if r.is_null() {
+                                            None
+                                        } else {
+                                            Some(r.to_string())
+                                        }
+                                    })
                                 });
+                            let mut options = Vec::new();
+                            if let Some(arr) =
+                                v.pointer("/params/options").and_then(|o| o.as_array())
+                            {
+                                for o in arr {
+                                    options.push((s(o, "optionId"), s(o, "name"), s(o, "kind")));
+                                }
                             }
-                            _ => {}
+                            let _ = ev_tx.send(AcpEvent::Permission {
+                                id: req_id,
+                                title,
+                                tool_call_id,
+                                command,
+                                options,
+                            });
                         }
+                        _ => {}
+                    }
+                    continue;
+                }
+                // réponse à une de nos requêtes
+                if let Some(id) = v.get("id") {
+                    let idn = id.as_u64().unwrap_or(0);
+                    let method = pending.lock().unwrap().remove(&idn).unwrap_or_default();
+                    if let Some(err) = v.get("error") {
+                        let _ = ev_tx.send(AcpEvent::Error(format!("ACP error: {err}")));
                         continue;
                     }
-                    // réponse à une de nos requêtes
-                    if let Some(id) = v.get("id") {
-                        let idn = id.as_u64().unwrap_or(0);
-                        let method = pending.lock().unwrap().remove(&idn).unwrap_or_default();
-                        if let Some(err) = v.get("error") {
-                            let _ = ev_tx.send(AcpEvent::Error(format!("ACP error: {err}")));
-                            continue;
+                    let Some(result) = v.get("result") else { continue };
+                    match method.as_str() {
+                        "session/new" => {
+                            let info = parse_session_new(result);
+                            *session_id.lock().unwrap() = Some(info.session_id.clone());
+                            let _ = ev_tx.send(AcpEvent::Ready(info));
+                            let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
                         }
-                        let Some(result) = v.get("result") else { continue };
-                        match method.as_str() {
-                            "session/new" => {
+                        "session/load" => {
+                            let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
+                            let _ = ev_tx.send(AcpEvent::ReplayDone);
+                        }
+                        "session/list" => {
+                            let _ = ev_tx.send(AcpEvent::Sessions(parse_sessions(result)));
+                        }
+                        "session/delete" => {
+                            let _ = ev_tx.send(AcpEvent::SessionDeleted(String::new()));
+                        }
+                        "session/set_config_option" => {
+                            let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
+                        }
+                        "session/prompt" => {
+                            let stop = result
+                                .get("stopReason")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("end_turn");
+                            let input = result
+                                .pointer("/usage/inputTokens")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
+                            let output = result
+                                .pointer("/usage/outputTokens")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
+                            let _ = ev_tx.send(AcpEvent::PromptDone {
+                                stop_reason: stop.to_string(),
+                                input,
+                                output,
+                            });
+                        }
+                        _ => {
+                            if result.get("sessionId").is_some() {
                                 let info = parse_session_new(result);
                                 *session_id.lock().unwrap() = Some(info.session_id.clone());
                                 let _ = ev_tx.send(AcpEvent::Ready(info));
                                 let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
-                            }
-                            "session/load" => {
-                                let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
-                                let _ = ev_tx.send(AcpEvent::ReplayDone);
-                            }
-                            "session/list" => {
-                                let _ = ev_tx.send(AcpEvent::Sessions(parse_sessions(result)));
-                            }
-                            "session/delete" => {
-                                let _ = ev_tx.send(AcpEvent::SessionDeleted(String::new()));
-                            }
-                            "session/set_config_option" => {
-                                let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
-                            }
-                            "session/prompt" => {
-                                let stop = result
-                                    .get("stopReason")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("end_turn");
-                                let input = result
-                                    .pointer("/usage/inputTokens")
-                                    .and_then(|x| x.as_u64())
-                                    .unwrap_or(0);
-                                let output = result
-                                    .pointer("/usage/outputTokens")
-                                    .and_then(|x| x.as_u64())
-                                    .unwrap_or(0);
+                            } else if let Some(stop) =
+                                result.get("stopReason").and_then(|x| x.as_str())
+                            {
                                 let _ = ev_tx.send(AcpEvent::PromptDone {
                                     stop_reason: stop.to_string(),
-                                    input,
-                                    output,
+                                    input: 0,
+                                    output: 0,
                                 });
-                            }
-                            _ => {
-                                if result.get("sessionId").is_some() {
-                                    let info = parse_session_new(result);
-                                    *session_id.lock().unwrap() = Some(info.session_id.clone());
-                                    let _ = ev_tx.send(AcpEvent::Ready(info));
-                                    let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
-                                } else if let Some(stop) = result.get("stopReason").and_then(|x| x.as_str()) {
-                                    let _ = ev_tx.send(AcpEvent::PromptDone {
-                                        stop_reason: stop.to_string(),
-                                        input: 0,
-                                        output: 0,
-                                    });
-                                } else if let Some(errors) = result.get("errors") {
-                                    let _ = ev_tx.send(AcpEvent::Error(format!("ACP: {errors}")));
-                                }
+                            } else if let Some(errors) = result.get("errors") {
+                                let _ = ev_tx.send(AcpEvent::Error(format!("ACP: {errors}")));
                             }
                         }
-                        let _ = id;
                     }
+                    let _ = id;
                 }
-                let _ = ev_tx.send(AcpEvent::Error("goose acp s'est arrêté".to_string()));
-            });
-        }
+            }
+            let _ = ev_tx.send(AcpEvent::Error("goose acp s'est arrêté".to_string()));
+        });
+    }
 
-        // --- handshake ---
-        write_json(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": {"readTextFile": false, "writeTextFile": false},
-                        "terminal": false
-                    }
+    // --- handshake ---
+    write_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false
                 }
-            }),
-        );
-        write_json(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0", "id": 2, "method": "session/new",
-                "params": {"cwd": cwd, "mcpServers": []}
-            }),
-        );
+            }
+        }),
+    );
+    write_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": cwd, "mcpServers": []}
+        }),
+    );
 
-        // --- writer : AcpCmd -> stdin ---
-        let mut next_id: u64 = 10;
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                AcpCmd::Prompt(text) => {
-                    let sid = session_id.lock().unwrap().clone();
-                    let Some(sid) = sid else { continue };
-                    pending.lock().unwrap().insert(next_id, "session/prompt".into());
+    // --- writer : AcpCmd -> serveur ---
+    let mut next_id: u64 = 10;
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            AcpCmd::Prompt(text) => {
+                let sid = session_id.lock().unwrap().clone();
+                let Some(sid) = sid else { continue };
+                pending.lock().unwrap().insert(next_id, "session/prompt".into());
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "id": next_id, "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}
+                    }),
+                );
+                next_id += 1;
+            }
+            AcpCmd::ListSessions => {
+                pending.lock().unwrap().insert(next_id, "session/list".into());
+                write_json(
+                    &mut stdin,
+                    &json!({"jsonrpc": "2.0", "id": next_id, "method": "session/list", "params": {}}),
+                );
+                next_id += 1;
+            }
+            AcpCmd::LoadSession { session_id: sid_req, cwd } => {
+                *session_id.lock().unwrap() = Some(sid_req.clone());
+                pending.lock().unwrap().insert(next_id, "session/load".into());
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "id": next_id, "method": "session/load",
+                        "params": {"sessionId": sid_req, "cwd": cwd, "mcpServers": []}
+                    }),
+                );
+                next_id += 1;
+            }
+            AcpCmd::SetMode(mode_id) => {
+                let sid = session_id.lock().unwrap().clone();
+                let Some(sid) = sid else { continue };
+                pending.lock().unwrap().insert(next_id, "session/set_mode".into());
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "id": next_id, "method": "session/set_mode",
+                        "params": {"sessionId": sid, "modeId": mode_id}
+                    }),
+                );
+                next_id += 1;
+            }
+            AcpCmd::DeleteSession(sid_del) => {
+                pending.lock().unwrap().insert(next_id, "session/delete".into());
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "id": next_id, "method": "session/delete",
+                        "params": {"sessionId": sid_del}
+                    }),
+                );
+                next_id += 1;
+            }
+            AcpCmd::SetConfig { config_id, value } => {
+                let sid = session_id.lock().unwrap().clone();
+                let Some(sid) = sid else { continue };
+                pending.lock().unwrap().insert(next_id, "session/set_config_option".into());
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "id": next_id, "method": "session/set_config_option",
+                        "params": {"sessionId": sid, "configId": config_id, "value": value}
+                    }),
+                );
+                next_id += 1;
+            }
+            AcpCmd::Permission { id, option_id } => {
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"outcome": {"outcome": "selected", "optionId": option_id}}
+                    }),
+                );
+            }
+            AcpCmd::Cancel => {
+                let sid = session_id.lock().unwrap().clone();
+                if let Some(sid) = sid {
                     write_json(
                         &mut stdin,
                         &json!({
-                            "jsonrpc": "2.0", "id": next_id, "method": "session/prompt",
-                            "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}
+                            "jsonrpc": "2.0", "method": "session/cancel",
+                            "params": {"sessionId": sid}
                         }),
                     );
-                    next_id += 1;
-                }
-                AcpCmd::ListSessions => {
-                    pending.lock().unwrap().insert(next_id, "session/list".into());
-                    write_json(
-                        &mut stdin,
-                        &json!({"jsonrpc": "2.0", "id": next_id, "method": "session/list", "params": {}}),
-                    );
-                    next_id += 1;
-                }
-                AcpCmd::LoadSession { session_id: sid_req, cwd } => {
-                    *session_id.lock().unwrap() = Some(sid_req.clone());
-                    pending.lock().unwrap().insert(next_id, "session/load".into());
-                    write_json(
-                        &mut stdin,
-                        &json!({
-                            "jsonrpc": "2.0", "id": next_id, "method": "session/load",
-                            "params": {"sessionId": sid_req, "cwd": cwd, "mcpServers": []}
-                        }),
-                    );
-                    next_id += 1;
-                }
-                AcpCmd::SetMode(mode_id) => {
-                    let sid = session_id.lock().unwrap().clone();
-                    let Some(sid) = sid else { continue };
-                    pending.lock().unwrap().insert(next_id, "session/set_mode".into());
-                    write_json(
-                        &mut stdin,
-                        &json!({
-                            "jsonrpc": "2.0", "id": next_id, "method": "session/set_mode",
-                            "params": {"sessionId": sid, "modeId": mode_id}
-                        }),
-                    );
-                    next_id += 1;
-                }
-                AcpCmd::DeleteSession(sid_del) => {
-                    pending.lock().unwrap().insert(next_id, "session/delete".into());
-                    write_json(
-                        &mut stdin,
-                        &json!({
-                            "jsonrpc": "2.0", "id": next_id, "method": "session/delete",
-                            "params": {"sessionId": sid_del}
-                        }),
-                    );
-                    next_id += 1;
-                }
-                AcpCmd::SetConfig { config_id, value } => {
-                    let sid = session_id.lock().unwrap().clone();
-                    let Some(sid) = sid else { continue };
-                    pending.lock().unwrap().insert(next_id, "session/set_config_option".into());
-                    write_json(
-                        &mut stdin,
-                        &json!({
-                            "jsonrpc": "2.0", "id": next_id, "method": "session/set_config_option",
-                            "params": {"sessionId": sid, "configId": config_id, "value": value}
-                        }),
-                    );
-                    next_id += 1;
-                }
-                AcpCmd::Permission { id, option_id } => {
-                    write_json(
-                        &mut stdin,
-                        &json!({
-                            "jsonrpc": "2.0", "id": id,
-                            "result": {"outcome": {"outcome": "selected", "optionId": option_id}}
-                        }),
-                    );
-                }
-                AcpCmd::Cancel => {
-                    let sid = session_id.lock().unwrap().clone();
-                    if let Some(sid) = sid {
-                        write_json(
-                            &mut stdin,
-                            &json!({
-                                "jsonrpc": "2.0", "method": "session/cancel",
-                                "params": {"sessionId": sid}
-                            }),
-                        );
-                    }
                 }
             }
         }
+    }
+    if let Some(mut child) = child {
         let _ = child.kill();
-    });
-
-    (cmd_tx, ev_rx)
+    }
 }
 
 
@@ -731,12 +858,17 @@ pub fn kill_shell_processes(command: &str) -> usize {
     let procs = scan_procs();
     let me = std::process::id();
 
-    // trouve le(s) goose acp enfants de geezer
-    let geese: Vec<u32> = procs
-        .iter()
-        .filter(|p| p.ppid == me && (p.cmd.contains("goose") || p.cmd.contains("acp")))
-        .map(|p| p.pid)
-        .collect();
+    // racines de la chasse : geezer lui-même si goose est embarqué (les shells
+    // sont ses descendants directs), sinon les enfants `goose acp` de geezer.
+    let geese: Vec<u32> = if embedded() {
+        vec![me]
+    } else {
+        procs
+            .iter()
+            .filter(|p| p.ppid == me && (p.cmd.contains("goose") || p.cmd.contains("acp")))
+            .map(|p| p.pid)
+            .collect()
+    };
     if geese.is_empty() {
         return 0;
     }
@@ -746,7 +878,11 @@ pub fn kill_shell_processes(command: &str) -> usize {
     let mut frontier: Vec<u32> = geese.clone();
     while let Some(pid) = frontier.pop() {
         for p in procs.iter().filter(|p| p.ppid == pid) {
-            if p.pid != pid && p.pid != me && !geese.contains(&p.pid) {
+            if p.pid != pid
+                && p.pid != me
+                && !geese.contains(&p.pid)
+                && !(p.cmd.contains("goose acp") || p.cmd.contains("/goose "))
+            {
                 desc.push(p);
                 frontier.push(p.pid);
             }

@@ -4,12 +4,29 @@ UI terminal custom pour **goose** : le côté épuré et inline de Claude Code
 (transcript qui défile, input en bas) + le côté spectaculaire de SuperSeedr
 (panneaux bordés, gauges, sparklines, hélice d'ADN, animations).
 
-C'est un **vrai client goose** : `geezer` lance `goose acp` (Agent Client Protocol,
-JSON-RPC sur stdio) en sous-processus, avec **ta config goose existante** (provider,
-modèle, extensions, `~/.config/goose/config.yaml`). Tu discutes donc avec le même
-agent que dans `goose`, juste avec cette interface.
+C'est un **vrai harness goose** : le moteur goose (crates `goose`/`oi-kit-*`) est
+**embarqué dans le binaire** et tourne dans le même processus que la TUI (runtime
+tokio interne + serveur ACP de goose relié par socket Unix, même JSON-RPC que
+`goose acp`). Aucun sous-processus `goose` n'est lancé au démarrage et le binaire
+`goose` n'est plus requis pour utiliser geezer. Il utilise **ta config goose
+existante** (provider, modèle, extensions, `~/.config/goose/config.yaml`, sessions
+`~/.local/share/goose/sessions/sessions.db`) : les sessions créées dans geezer sont
+visibles depuis `goose` et inversement.
 
-100 % ratatui 0.30 + crossterm 0.29, un seul binaire Rust (~2 Mo).
+100 % ratatui 0.30 + crossterm 0.29, un seul binaire Rust (~80 Mo, moteur goose inclus).
+
+### Mettre à jour goose embarqué
+
+Le moteur est épinglé par le tag git dans `Cargo.toml` (`aaif-goose/goose`) :
+
+```bash
+scripts/bump-goose.sh v1.65.0     # met à jour le tag + GOOSE_VERSION, rebuild
+# ou à la main : éditer le tag dans Cargo.toml, puis `cargo build --release`
+```
+
+Le binaire `~/.local/bin/geezer` est un lien vers `target/release/geezer`, donc
+c'est immédiat. Pour comparer avec un goose externe (mode historique
+sous-processus `goose acp`) : `GEEZER_EXTERNAL_GOOSE=1 geezer`.
 
 ## Fonctionnalités (POC)
 
@@ -31,8 +48,9 @@ ln -sf ~/Projects/geezer/target/release/geezer ~/.local/bin/geezer
 Ensuite, n'importe où : `geezer` → ça ouvre la TUI et tu tapes ton message,
 goose répond pour de vrai (texte en streaming, thinking, appels d'outils, permissions).
 
-Prérequis : `goose` dans le PATH (`~/.local/bin/goose`) et une config goose valide
-(`~/.config/goose/config.yaml`). Le cwd de geezer est le dossier d'où tu le lances :
+Prérequis : une config goose valide (`~/.config/goose/config.yaml`, provider + clés).
+Le binaire `goose` dans le PATH n'est **plus** nécessaire (seulement si tu forces
+`GEEZER_EXTERNAL_GOOSE=1`). Le cwd de geezer est le dossier d'où tu le lances :
 `cd ~/Projects/mon-projet && geezer` → goose travaille dans ce dossier (le panneau GIT
 affiche la branche git, les modifs, le dernier commit… en vrai).
 

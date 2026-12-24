@@ -2,7 +2,7 @@
 //! geezer — custom goose TUI : UI hybride Claude Code × SuperSeedr (ANSI, suit le thème du terminal).
 //!
 //! Modes :
-//!   geezer                                 -> TUI live branché sur le vrai goose (`goose acp`)
+//!   geezer                                 -> TUI live sur le moteur goose embarqué (in-process)
 //!   geezer --demo                          -> TUI live en mode démo (transcript simulé)
 //!   geezer --snapshot out.svg --tick 90    -> rendu headless (TestBackend) -> SVG
 mod acp;
@@ -77,7 +77,11 @@ fn main() -> io::Result<()> {
             }
             "--help" | "-h" => {
                 println!("geezer 0.1 — custom goose TUI (Claude Code × SuperSeedr)");
-                println!("  geezer                                   TUI live (vrai goose via ACP)");
+                println!(
+                    "  geezer                                   TUI live — moteur goose embarqué v{} (in-process)",
+                    acp::GOOSE_VERSION
+                );
+                println!("                                           GEEZER_EXTERNAL_GOOSE=1 = sous-processus `goose acp`");
                 println!("  geezer --demo                            TUI live en mode démo");
                 println!("  geezer --snapshot out.svg [--tick N]     rendu headless en SVG");
                 println!("  options: --cols 140 --rows 42");

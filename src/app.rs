@@ -865,6 +865,20 @@ impl App {
         }
     }
 
+    /// Ouvre directement le picker des sessions (clic sur l'en-tête de la carte SESSION).
+    pub fn open_resume_picker(&mut self) {
+        if self.sessions.is_empty() {
+            self.request_sessions(true);
+            return;
+        }
+        let cur = self
+            .sessions
+            .iter()
+            .position(|s| s.id == self.session)
+            .unwrap_or(0);
+        self.picker = Some(Picker { kind: PickerKind::Resume, sel: cur });
+    }
+
     /// Liste affichée dans la sidebar : sessions récentes, session courante en tête.
     pub fn sidebar_sessions(&self, max: usize) -> Vec<(bool, String, String)> {
         let mut out: Vec<(bool, String, String)> = Vec::new();

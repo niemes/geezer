@@ -677,11 +677,16 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     ]));
     let mut sh = sec_spans(th, "SESSIONS ");
     sh.push(Span::styled("Alt+←→ · clic", dim(th.overlay0)));
+    sh.push(Span::styled(" ⇆", dim(th.aqua)));
     lines.push(Line::from(sh));
 
     let room = (inner.height as usize).saturating_sub(lines.len());
     let sess = app.sidebar_sessions(room);
     let mut hits: Vec<(u16, usize)> = Vec::new();
+    // clic sur le titre / l'id de la session courante → ouvre le picker des sessions
+    for r in 0..lines.len().min(2) {
+        hits.push((inner.y + r as u16, usize::MAX));
+    }
     for (i, (is_cur, title, _id)) in sess.iter().enumerate() {
         if lines.len() >= inner.height as usize {
             break;

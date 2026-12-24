@@ -660,21 +660,18 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         app.session_title.clone()
     };
-    lines.push(Line::from(Span::styled(
-        format!(" {} ", fit(&cur_title, w.saturating_sub(2))),
+    let mut head: Vec<Span<'static>> = vec![Span::styled(
+        format!(" {} ", truncate(&cur_title, w.saturating_sub(44))),
         bold(th.text),
-    )));
-    lines.push(Line::from(vec![
-        Span::styled(format!(" #{}", fit(&app.session, 14)), dim(th.subtext0)),
-        Span::styled(
-            format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
-            dim(th.subtext1),
-        ),
-    ]));
-
-    let mut sh = sec_spans(th, "SESSIONS ");
-    sh.push(Span::styled("Alt+←→ · clic", dim(th.overlay0)));
-    lines.push(Line::from(sh));
+    )];
+    head.push(Span::styled(format!("#{}", fit(&app.session, 14)), dim(th.subtext0)));
+    head.push(Span::styled(
+        format!(" · {} · {} tour{}", fmt_secs(app.tick), app.turns, if app.turns > 1 { "s" } else { "" }),
+        dim(th.subtext1),
+    ));
+    head.push(Span::styled("   SESSIONS ", Style::default().fg(th.subtext0).add_modifier(Modifier::BOLD)));
+    head.push(Span::styled("↑↓ Alt+←→ · clic", dim(th.overlay0)));
+    lines.push(Line::from(head));
 
     let room = (inner.height as usize).saturating_sub(lines.len());
     let sess = app.sidebar_sessions(room);
@@ -786,10 +783,8 @@ fn draw_git_line(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_bottom(frame: &mut Frame, area: Rect, app: &mut App) {
-    // bandeau bas : hélice à gauche, carte SESSION à droite (position de l'ancienne carte GIT)
-    let cols = Layout::horizontal([Constraint::Min(40), Constraint::Length(34)]).split(area);
-    draw_helix(frame, cols[0], app);
-    draw_session_panel(frame, cols[1], app);
+    // bandeau bas : carte SESSION pleine largeur (l'hélice est passée dans la colonne droite)
+    draw_session_panel(frame, area, app);
 }
 
 fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1527,7 +1522,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let input_lines = input_line_count(app, area.width.saturating_sub(4));
     let input_h = 2 + input_lines; // bordures + lignes wrappées
 
-    let bottom_h = 9u16.min(area.height.saturating_sub(16));
+    let bottom_h = 7u16.min(area.height.saturating_sub(16));
     let rows = Layout::vertical([
         Constraint::Min(12),
         Constraint::Length(bottom_h),
@@ -1556,14 +1551,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let right = Layout::vertical([
         Constraint::Length(11),
         Constraint::Length(proc_h),
-        Constraint::Min(6),
+        Constraint::Min(4),
+        Constraint::Length(7),
         Constraint::Length(6),
     ])
     .split(cols[1]);
     draw_header(frame, right[0], app);
     draw_processes(frame, right[1], app);
     draw_activity(frame, right[2], app);
-    draw_throughput(frame, right[3], app);
+    draw_helix(frame, right[3], app);
+    draw_throughput(frame, right[4], app);
 
     // surbrillance de la sélection souris dans la conversation
     if let Some(sel) = app.sel {

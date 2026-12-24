@@ -139,8 +139,8 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 │                                              │  SESSIONS ▸ clic    │
 │                                              └─────────────────────┤
 ├────────────────────────────────────────────────────────────────────┤
-│ ✎ MESSAGE  ⎇ GIT …            ◆ MODÈLE … (dans le titre de la boîte)│
-│ ❯ …curseur…                                          popup /commandes│
+│ ✎ MESSAGE  ⎇ GIT … (bordure haute de la boîte)                     │
+│ ❯ …curseur…                          ◆ modèle compact (bordure basse)│
 ├────────────────────────────────────────────────────────────────────┤
 │ footer : raccourcis + session/provider/modèle                      │
 └────────────────────────────────────────────────────────────────────┘

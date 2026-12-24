@@ -780,18 +780,19 @@ fn model_spans(app: &App) -> Vec<Span<'static>> {
         "think off".to_string()
     };
     let ratio = app.context_used as f32 / app.context_limit.max(1) as f32;
-    let bar_col = if ratio > 0.85 {
+    let ctx_col = if ratio > 0.85 {
         th.red
     } else if ratio > 0.65 {
         th.yellow
     } else {
         th.green
     };
-    let mut spans: Vec<Span<'static>> = sec_spans(th, "◆ MODÈLE ");
-    spans.push(Span::styled(app.model.clone(), bold(th.yellow)));
-    spans.push(Span::styled(format!(" · {}", app.provider), dim(th.subtext0)));
-    spans.push(Span::styled(format!(" · {think}"), dim(th.subtext0)));
-    spans.push(Span::styled("  EFFORT ", dim(th.subtext1)));
+    let mut spans: Vec<Span<'static>> = vec![
+        Span::styled(" ◆ ", dim(th.aqua)),
+        Span::styled(app.model.clone(), bold(th.yellow)),
+        Span::styled(format!(" · {think}"), dim(th.subtext0)),
+        Span::styled("  ", Style::default()),
+    ];
     for i in 0..5u8 {
         let on = i < app.effort;
         let (ch, c) = if app.style == DotStyle::Blocks {
@@ -802,29 +803,25 @@ fn model_spans(app: &App) -> Vec<Span<'static>> {
         spans.push(Span::styled(ch, dim(c)));
     }
     spans.push(Span::styled(format!(" {}", app.effort_label), dim(th.yellow)));
-    spans.push(Span::styled("  CONTEXTE ", dim(th.subtext1)));
+    spans.push(Span::styled("  ctx ", dim(th.subtext1)));
     spans.push(Span::styled(
         format!("{}/{}", fmt_ctx(app.context_used), fmt_ctx(app.context_limit)),
         dim(th.text),
     ));
-    spans.push(Span::styled(" ", Style::default()));
-    spans.extend(gauge_spans(ratio, 12, th, app.style, bar_col));
-    spans.push(Span::styled(format!(" {:.0}%", ratio * 100.0), dim(th.subtext1)));
-    spans.push(Span::styled("  MODE ", dim(th.subtext1)));
+    spans.push(Span::styled(
+        format!(" {:.0}%", ratio * 100.0),
+        dim(ctx_col),
+    ));
+    spans.push(Span::styled("  ", Style::default()));
     spans.push(Span::styled(
         format!(" {} ", app.mode),
         Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD),
     ));
-    spans.push(Span::styled(" ⇥ Maj+Tab", dim(th.overlay0)));
     let enabled = app.extensions.iter().filter(|e| e.enabled).count();
-    spans.push(Span::styled(format!("  EXT {}/{} ", enabled, app.extensions.len()), dim(th.subtext1)));
-    for i in 0..app.extensions.len() {
-        let on = i < enabled;
-        spans.push(Span::styled(
-            if on { "●" } else { "○" },
-            dim(if on { th.green } else { th.overlay0 }),
-        ));
-    }
+    spans.push(Span::styled(
+        format!("  ext {}/{}", enabled, app.extensions.len()),
+        dim(th.subtext1),
+    ));
     spans
 }
 
@@ -1178,7 +1175,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · glisser copier · Ctrl+O outils · Ctrl+X stop "
     };
-    // Titre de la boîte : « ✎ MESSAGE  ⎇ GIT … » à gauche, « ◆ MODÈLE … » à droite.
+    // Titre haut : « ✎ MESSAGE  ⎇ GIT … » ; bordure basse à droite : modèle compact.
     let width = area.width as usize;
     let mut left = vec![
         Span::styled(" ✎ ", bold(th.aqua)),
@@ -1187,31 +1184,37 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     ];
     let left_w = spans_width(&left);
     let git = git_spans(app);
-    let model = model_spans(app);
-    // le modèle prend la droite (max ~55% de la largeur), le git garde la place à gauche
-    let max_model = spans_width(&model)
-        .min(width.saturating_sub(left_w + 24))
-        .min(width.saturating_mul(55) / 100);
-    let right = if spans_width(&model) > max_model {
-        clip_spans(model, max_model, th)
-    } else {
-        model
-    };
-    let right_w = spans_width(&right);
-    let max_git = width.saturating_sub(left_w + right_w + 2);
+    let max_git = width.saturating_sub(left_w + 2);
     let git = if spans_width(&git) > max_git {
         clip_spans(git, max_git, th)
     } else {
         git
     };
     left.extend(git);
+
+    let model = model_spans(app);
+    let right_cap = width.saturating_sub(4);
+    let right = if spans_width(&model) > right_cap {
+        clip_spans(model, right_cap, th)
+    } else {
+        model
+    };
+    let right_w = spans_width(&right);
+
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border_col))
-        .title(Line::from(left))
-        .title_bottom(Line::from(Span::styled(hint, dim(th.overlay0))).right_aligned());
+        .title(Line::from(left));
     if !right.is_empty() {
-        block = block.title(Line::from(right).right_aligned());
+        block = block.title_bottom(Line::from(right).right_aligned());
+    }
+    // l'aide ne s'affiche à gauche de la bordure basse que s'il reste la place
+    let hint_w = UnicodeWidthStr::width(hint);
+    if width > hint_w + right_w + 6 {
+        block = block.title_bottom(Line::from(Span::styled(
+            hint.to_string(),
+            dim(th.overlay0),
+        )));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);

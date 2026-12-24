@@ -231,6 +231,8 @@ pub struct App {
     pub sessions: Vec<SessionEntry>,
     pub picker: Option<Picker>,
     pub replaying: bool,
+    /// État courant mis de côté pendant un `session/load` (restauré si le chargement échoue).
+    pub session_before_load: Option<(String, String, Vec<Msg>)>,
     // navigation : sessions (sidebar) & processus (panneau droit)
     pub want_resume_picker: bool,
     pub pending_delete: Option<String>,
@@ -319,6 +321,7 @@ impl App {
             sessions: Vec::new(),
             picker: None,
             replaying: false,
+            session_before_load: None,
             want_resume_picker: false,
             pending_delete: None,
             sessions_hit: Vec::new(),
@@ -902,16 +905,17 @@ impl App {
             .collect()
     }
 
-    /// Charge une session (reprise) par id.
+    /// Charge une session (reprise) par id. Un tour en cours est annulé au
+    /// passage : changer de session n'est jamais bloqué (plus de « tour en cours »).
     pub fn load_session_by_id(&mut self, id: &str, title: Option<String>) {
-        if self.is_busy() || !self.pending_permissions.is_empty() {
-            self.activity.push(Activity {
-                tick: self.tick,
-                glyph: "✋",
-                accent: Accent::Yellow,
-                text: "tour en cours — Ctrl+C pour annuler avant de changer de session".into(),
-            });
-            return;
+        let was_busy = self.is_busy() || !self.pending_permissions.is_empty();
+        if was_busy {
+            // abandonne proprement le tour courant avant de charger l'autre session
+            self.deny_all_permissions();
+            self.queue.clear();
+            if let Some(tx) = &self.acp_tx {
+                let _ = tx.send(AcpCmd::Cancel);
+            }
         }
         let cwd = self
             .sessions
@@ -925,6 +929,14 @@ impl App {
                 .find(|s| s.id == id)
                 .map(|s| s.title.clone())
         });
+        // garde l'état courant pour pouvoir y revenir si le chargement échoue
+        if !self.replaying {
+            self.session_before_load = Some((
+                self.session.clone(),
+                self.session_title.clone(),
+                self.msgs.clone(),
+            ));
+        }
         self.msgs.clear();
         self.tool_view = None;
         self.pending_permissions.clear();
@@ -948,35 +960,35 @@ impl App {
             tick: self.tick,
             glyph: "⟲",
             accent: Accent::Aqua,
-            text: format!("reprise de #{}…", id),
+            text: if was_busy {
+                format!("tour annulé — reprise de #{}…", id)
+            } else {
+                format!("reprise de #{}…", id)
+            },
         });
     }
 
-    /// Alt+←/→ : session précédente / suivante dans la liste.
+    /// Alt+←/→ : session précédente / suivante, dans l'ordre exact de la sidebar.
     pub fn cycle_session(&mut self, delta: i32) {
-        if self.sessions.is_empty() {
+        let list = self.sidebar_sessions(self.sessions.len().saturating_add(1));
+        if list.is_empty() {
             return;
         }
-        let cur = self
-            .sessions
-            .iter()
-            .position(|s| s.id == self.session)
-            .unwrap_or(0);
-        let n = self.sessions.len() as i32;
+        let cur = list.iter().position(|(is_cur, _, _)| *is_cur).unwrap_or(0);
+        let n = list.len() as i32;
         let next = ((cur as i32 + delta) % n + n) % n;
-        let id = self.sessions[next as usize].id.clone();
+        let (_, title, id) = list[next as usize].clone();
         if id != self.session {
-            self.load_session_by_id(&id, None);
+            self.load_session_by_id(&id, Some(title));
         }
     }
 
     pub fn switch_session_index(&mut self, idx: usize) {
         // l'index est celui de la liste sidebar (peut inclure la session courante en tête)
-        let list = self.sidebar_sessions(8);
-        if let Some((_, _, id)) = list.get(idx).cloned() {
+        let list = self.sidebar_sessions(self.sessions.len().saturating_add(1));
+        if let Some((_, title, id)) = list.get(idx).cloned() {
             if id != self.session {
-                let title = list.get(idx).map(|(_, t, _)| t.clone());
-                self.load_session_by_id(&id, title);
+                self.load_session_by_id(&id, Some(title));
             }
         }
     }
@@ -1599,6 +1611,24 @@ impl App {
                 command,
                 options,
             } => {
+                // Demande provenant d'un tour qu'on vient d'abandonner (changement
+                // de session) : on refuse tout de suite au lieu de laisser un modal.
+                if self.replaying || !self.prompt_in_flight {
+                    let pick = options
+                        .iter()
+                        .find(|(_, _, kind)| {
+                            let k = kind.to_lowercase();
+                            k.contains("reject") || k.contains("deny")
+                        })
+                        .or_else(|| options.last())
+                        .map(|(oid, _, _)| oid.clone());
+                    if let Some(option_id) = pick {
+                        if let Some(tx) = &self.acp_tx {
+                            let _ = tx.send(AcpCmd::Permission { id, option_id });
+                        }
+                    }
+                    return;
+                }
                 let n = self.pending_permissions.len() + 1;
                 self.pending_permissions.push_back(PendingPermission {
                     id,
@@ -1677,6 +1707,7 @@ impl App {
             }
             AcpEvent::ReplayDone => {
                 self.replaying = false;
+                self.session_before_load = None;
                 self.prompt_in_flight = false;
                 if let Some(idx) = self.stream_idx.take() {
                     self.msgs[idx].streaming = false;
@@ -1697,6 +1728,15 @@ impl App {
             }
             AcpEvent::Error(e) => {
                 self.prompt_in_flight = false;
+                self.replaying = false;
+                // échec de session/load : on revient sur la session précédente
+                if let Some((sid, title, msgs)) = self.session_before_load.take() {
+                    self.session = sid;
+                    self.session_title = title;
+                    if msgs.len() > self.msgs.len() {
+                        self.msgs = msgs;
+                    }
+                }
                 self.msgs.push(Msg {
                     role: Role::System,
                     text: format!("⚠ {e}"),

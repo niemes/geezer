@@ -527,6 +527,15 @@ fn spawn_embedded_goose(server: std::os::unix::net::UnixStream, ev_tx: Sender<Ac
     }
 }
 
+/// Requête en attente de réponse : méthode + session active au moment de l'envoi
+/// (permet d'ignorer les réponses/notifications d'une session abandonnée).
+#[derive(Default)]
+struct PendingReq {
+    method: String,
+    sid: Option<String>,
+    prev_sid: Option<String>,
+}
+
 /// Boucle du client ACP : handshake, reader (serveur → événements), writer (commandes → serveur).
 fn protocol_loop(
     cwd: String,
@@ -538,7 +547,7 @@ fn protocol_loop(
 ) {
     let session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // id de requête → méthode (pour router les réponses)
-    let pending: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let pending: Arc<Mutex<HashMap<u64, PendingReq>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // --- reader : sortie serveur -> AcpEvent ---
     {
@@ -565,6 +574,15 @@ fn protocol_loop(
                 if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
                     match method {
                         "session/update" => {
+                            // ignore les événements d'une session qu'on vient de quitter
+                            let upd_sid = v
+                                .pointer("/params/sessionId")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let active = session_id.lock().unwrap().clone().unwrap_or_default();
+                            if !upd_sid.is_empty() && !active.is_empty() && upd_sid != active {
+                                continue;
+                            }
                             if let Some(update) = v.pointer("/params/update") {
                                 parse_update(update, &ev_tx);
                             }
@@ -617,9 +635,24 @@ fn protocol_loop(
                 // réponse à une de nos requêtes
                 if let Some(id) = v.get("id") {
                     let idn = id.as_u64().unwrap_or(0);
-                    let method = pending.lock().unwrap().remove(&idn).unwrap_or_default();
+                    let req = pending.lock().unwrap().remove(&idn).unwrap_or_default();
+                    let method = req.method.clone();
+                    let cur = session_id.lock().unwrap().clone();
+                    // réponse tardive d'une session abandonnée (changement de session) ?
+                    let stale = req.sid.is_some() && req.sid != cur;
                     if let Some(err) = v.get("error") {
-                        let _ = ev_tx.send(AcpEvent::Error(format!("ACP error: {err}")));
+                        if method == "session/load" && !stale {
+                            // le chargement a échoué : on remet l'ancienne session active
+                            if let Some(prev) = req.prev_sid.clone() {
+                                *session_id.lock().unwrap() = Some(prev);
+                            }
+                            let _ = ev_tx.send(AcpEvent::Error(format!("ACP error: {err}")));
+                        } else if !stale {
+                            let _ = ev_tx.send(AcpEvent::Error(format!("ACP error: {err}")));
+                        }
+                        continue;
+                    }
+                    if stale {
                         continue;
                     }
                     let Some(result) = v.get("result") else { continue };
@@ -717,7 +750,14 @@ fn protocol_loop(
             AcpCmd::Prompt(text) => {
                 let sid = session_id.lock().unwrap().clone();
                 let Some(sid) = sid else { continue };
-                pending.lock().unwrap().insert(next_id, "session/prompt".into());
+                pending.lock().unwrap().insert(
+                    next_id,
+                    PendingReq {
+                        method: "session/prompt".into(),
+                        sid: Some(sid.clone()),
+                        prev_sid: None,
+                    },
+                );
                 write_json(
                     &mut stdin,
                     &json!({
@@ -728,7 +768,13 @@ fn protocol_loop(
                 next_id += 1;
             }
             AcpCmd::ListSessions => {
-                pending.lock().unwrap().insert(next_id, "session/list".into());
+                pending.lock().unwrap().insert(
+                    next_id,
+                    PendingReq {
+                        method: "session/list".into(),
+                        ..Default::default()
+                    },
+                );
                 write_json(
                     &mut stdin,
                     &json!({"jsonrpc": "2.0", "id": next_id, "method": "session/list", "params": {}}),
@@ -736,8 +782,15 @@ fn protocol_loop(
                 next_id += 1;
             }
             AcpCmd::LoadSession { session_id: sid_req, cwd } => {
-                *session_id.lock().unwrap() = Some(sid_req.clone());
-                pending.lock().unwrap().insert(next_id, "session/load".into());
+                let prev = session_id.lock().unwrap().replace(sid_req.clone());
+                pending.lock().unwrap().insert(
+                    next_id,
+                    PendingReq {
+                        method: "session/load".into(),
+                        sid: Some(sid_req.clone()),
+                        prev_sid: prev,
+                    },
+                );
                 write_json(
                     &mut stdin,
                     &json!({
@@ -750,7 +803,14 @@ fn protocol_loop(
             AcpCmd::SetMode(mode_id) => {
                 let sid = session_id.lock().unwrap().clone();
                 let Some(sid) = sid else { continue };
-                pending.lock().unwrap().insert(next_id, "session/set_mode".into());
+                pending.lock().unwrap().insert(
+                    next_id,
+                    PendingReq {
+                        method: "session/set_mode".into(),
+                        sid: Some(sid.clone()),
+                        prev_sid: None,
+                    },
+                );
                 write_json(
                     &mut stdin,
                     &json!({
@@ -761,7 +821,13 @@ fn protocol_loop(
                 next_id += 1;
             }
             AcpCmd::DeleteSession(sid_del) => {
-                pending.lock().unwrap().insert(next_id, "session/delete".into());
+                pending.lock().unwrap().insert(
+                    next_id,
+                    PendingReq {
+                        method: "session/delete".into(),
+                        ..Default::default()
+                    },
+                );
                 write_json(
                     &mut stdin,
                     &json!({
@@ -774,7 +840,14 @@ fn protocol_loop(
             AcpCmd::SetConfig { config_id, value } => {
                 let sid = session_id.lock().unwrap().clone();
                 let Some(sid) = sid else { continue };
-                pending.lock().unwrap().insert(next_id, "session/set_config_option".into());
+                pending.lock().unwrap().insert(
+                    next_id,
+                    PendingReq {
+                        method: "session/set_config_option".into(),
+                        sid: Some(sid.clone()),
+                        prev_sid: None,
+                    },
+                );
                 write_json(
                     &mut stdin,
                     &json!({

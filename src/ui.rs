@@ -573,8 +573,8 @@ fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
         bits[(dy / 4) * w + dx / 2] |= bit;
     };
 
-    // La vitesse de rotation dépend du débit (tok/s) : l'hélice "s'agite" quand ça streame.
-    let speed = 0.055 + app.tok_now as f32 / 650.0;
+    // Rotation très lente (≈70 s/tour au repos) ; elle ne s'accélère qu'un peu quand ça streame.
+    let speed = 0.003 + app.tok_now as f32 / 8000.0;
     let phase = app.tick as f32 * speed;
     let mid = (dh as f32 - 1.0) / 2.0;
     let amp = (dh as f32 / 2.0 - 2.5).max(1.0);
@@ -613,7 +613,7 @@ fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
                 char::from_u32(0x2800 + b as u32).unwrap_or(' ')
             };
             // dégradé qui glisse le long de l'hélice + dans le temps
-            let grad = cx as f32 / w as f32 * 0.85 + app.tick as f32 / 180.0;
+            let grad = cx as f32 / w as f32 * 0.85 + app.tick as f32 / 2400.0;
             let col = th.scale_at(grad);
             if cur_col == Some(col) {
                 cur.push(ch);

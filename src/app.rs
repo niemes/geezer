@@ -259,8 +259,12 @@ impl App {
             demo_step: 0,
             demo_wait: 0,
             activity: Vec::new(),
-            tok_hist: (0..40).map(|i| demo_rate(-(40 - i))).collect(),
-            tok_now: 40,
+            tok_hist: if demo {
+                (0..40).map(|i| demo_rate(-(40 - i))).collect()
+            } else {
+                vec![0; 40]
+            },
+            tok_now: if demo { 40 } else { 0 },
             session: if demo { "a3f9c2".into() } else { "…".into() },
             provider: if demo { "ollama_cloud".into() } else { "…".into() },
             model: if demo { "deepseek-v4.1-flash".into() } else { "…".into() },

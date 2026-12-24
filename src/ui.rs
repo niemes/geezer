@@ -1104,9 +1104,15 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         "replay" => "reprise",
         _ => "prêt",
     };
+    // spinner uniquement quand quelque chose tourne ; au repos c'est un point fixe
+    let (status_glyph, glyph_col) = if busy {
+        (spinner(app.tick), status_col)
+    } else {
+        ("●", th.green)
+    };
     let status_line = Line::from(vec![
         Span::styled(" ", Style::default()),
-        Span::styled(format!("{} ", spinner(app.tick)), dim(status_col)),
+        Span::styled(format!("{} ", status_glyph), dim(glyph_col)),
         Span::styled(status_word.to_string(), dim(status_col)),
         Span::styled(format!(" · {} tok/s", app.tok_now), dim(th.green)),
         Span::styled(format!(" · ${:.4}", app.cost_usd), dim(th.yellow)),

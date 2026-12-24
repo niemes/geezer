@@ -699,71 +699,14 @@ fn draw_session_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_model_line(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(dim(th.border))
-        .title(Line::from(vec![
-            Span::styled(" ◆ ", dim(th.yellow)),
-            Span::styled("MODÈLE", bold(th.text)),
-        ]));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width < 10 || inner.height < 2 {
-        return;
-    }
-    let w = inner.width as usize;
-    let max_y = inner.y + inner.height;
-    let mut y = inner.y;
-    let put = |frame: &mut Frame, lines: Vec<Line<'static>>, y: &mut u16| {
-        if *y >= max_y {
-            return;
-        }
-        let h = (lines.len() as u16).min(max_y - *y);
-        let r = Rect { x: inner.x, y: *y, width: inner.width, height: h };
-        frame.render_widget(Paragraph::new(lines), r);
-        *y += h;
-    };
-
     let think = if app.thinking_enabled {
         format!("think {}", fmt_tok(app.thinking_tokens))
     } else {
         "think off".to_string()
     };
-    let mut eff: Vec<Span<'static>> = vec![Span::styled(
-        "  EFFORT ",
-        Style::default().fg(th.subtext0).add_modifier(Modifier::BOLD),
-    )];
-    for i in 0..5u8 {
-        let on = i < app.effort;
-        let (ch, c) = if app.style == DotStyle::Blocks {
-            (if on { "▰" } else { "▱" }, if on { th.green } else { th.surface2 })
-        } else {
-            (if on { "●" } else { "○" }, if on { th.green } else { th.surface2 })
-        };
-        eff.push(Span::styled(ch, dim(c)));
-    }
-    eff.push(Span::styled(format!(" {}", app.effort_label), bold(th.yellow)));
-    put(
-        frame,
-        vec![
-            Line::from(Span::styled(
-                format!("  {}", fit(&app.model, w.saturating_sub(2))),
-                bold(th.yellow),
-            )),
-            Line::from(vec![
-                Span::styled(format!("  {}", fit(&app.provider, 14)), dim(th.subtext0)),
-                Span::styled(format!(" · {think}"), dim(th.subtext0)),
-            ]),
-            Line::from(eff),
-        ],
-        &mut y,
-    );
-
-    // --- CONTEXTE ---------------------------------------------------------
     let ratio = app.context_used as f32 / app.context_limit.max(1) as f32;
-    let bar_w = w.saturating_sub(2).min(28);
     let bar_col = if ratio > 0.85 {
         th.red
     } else if ratio > 0.65 {
@@ -771,139 +714,82 @@ fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         th.green
     };
-    let mut ctx_label = sec_spans(th, "CONTEXTE ");
-    ctx_label.push(Span::styled(
+    let mut spans: Vec<Span<'static>> = sec_spans(th, "◆ MODÈLE ");
+    spans.push(Span::styled(app.model.clone(), bold(th.yellow)));
+    spans.push(Span::styled(format!(" · {}", app.provider), dim(th.subtext0)));
+    spans.push(Span::styled(format!(" · {think}"), dim(th.subtext0)));
+    spans.push(Span::styled("  EFFORT ", dim(th.subtext1)));
+    for i in 0..5u8 {
+        let on = i < app.effort;
+        let (ch, c) = if app.style == DotStyle::Blocks {
+            (if on { "▰" } else { "▱" }, if on { th.green } else { th.surface2 })
+        } else {
+            (if on { "●" } else { "○" }, if on { th.green } else { th.surface2 })
+        };
+        spans.push(Span::styled(ch, dim(c)));
+    }
+    spans.push(Span::styled(format!(" {}", app.effort_label), dim(th.yellow)));
+    spans.push(Span::styled("  CONTEXTE ", dim(th.subtext1)));
+    spans.push(Span::styled(
         format!("{}/{}", fmt_ctx(app.context_used), fmt_ctx(app.context_limit)),
-        bold(th.text),
+        dim(th.text),
     ));
-    ctx_label.push(Span::styled(format!(" · {:.0}%", ratio * 100.0), dim(th.subtext1)));
-    put(
-        frame,
-        vec![
-            Line::from(ctx_label),
-            {
-                let mut bar_spans: Vec<Span<'static>> = vec![Span::styled("  ", Style::default())];
-                bar_spans.extend(gauge_spans(ratio, bar_w, th, app.style, bar_col));
-                Line::from(bar_spans)
-            },
-        ],
-        &mut y,
-    );
-
-    // --- MODE d'approbation ----------------------------------------------
-    let mut mode_line = sec_spans(th, "MODE ");
-    mode_line.push(Span::styled(" ▸▸ ", bold(th.aqua)));
-    mode_line.push(Span::styled(
+    spans.push(Span::styled(" ", Style::default()));
+    spans.extend(gauge_spans(ratio, 12, th, app.style, bar_col));
+    spans.push(Span::styled(format!(" {:.0}%", ratio * 100.0), dim(th.subtext1)));
+    spans.push(Span::styled("  MODE ", dim(th.subtext1)));
+    spans.push(Span::styled(
         format!(" {} ", app.mode),
         Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD),
     ));
-    mode_line.push(Span::styled(" ⇥ Maj+Tab", dim(th.overlay0)));
-    put(frame, vec![Line::from(mode_line)], &mut y);
-
-    // --- EXTENSIONS (compact, une ligne) ---------------------------------
-    let enabled: Vec<&str> = app
-        .extensions
-        .iter()
-        .filter(|e| e.enabled)
-        .map(|e| short_ext(e.name))
-        .collect();
-    let mut ext = sec_spans(th, "EXT ");
-    ext.push(Span::styled(
-        format!("{}/{} ", enabled.len(), app.extensions.len()),
-        dim(th.subtext1),
-    ));
+    spans.push(Span::styled(" ⇥ Maj+Tab", dim(th.overlay0)));
+    let enabled = app.extensions.iter().filter(|e| e.enabled).count();
+    spans.push(Span::styled(format!("  EXT {}/{} ", enabled, app.extensions.len()), dim(th.subtext1)));
     for i in 0..app.extensions.len() {
-        let on = i < enabled.len();
-        ext.push(Span::styled(
+        let on = i < enabled;
+        spans.push(Span::styled(
             if on { "●" } else { "○" },
             dim(if on { th.green } else { th.overlay0 }),
         ));
     }
-    put(frame, vec![Line::from(ext)], &mut y);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_git_panel(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_git_line(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(dim(th.border))
-        .title(Line::from(vec![
-            Span::styled(" ⎇ ", dim(th.purple)),
-            Span::styled("GIT", bold(th.text)),
-        ]));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width < 10 || inner.height < 2 {
-        return;
-    }
-    let w = inner.width as usize;
-    let max_y = inner.y + inner.height;
-    let mut y = inner.y;
-    let put = |frame: &mut Frame, lines: Vec<Line<'static>>, y: &mut u16| {
-        if *y >= max_y {
-            return;
-        }
-        let h = (lines.len() as u16).min(max_y - *y);
-        let r = Rect { x: inner.x, y: *y, width: inner.width, height: h };
-        frame.render_widget(Paragraph::new(lines), r);
-        *y += h;
-    };
-
     let g = &app.git;
-    let mut g2: Vec<Span<'static>> = vec![
-        Span::styled(format!("  ⎇ {}", fit(&g.branch, 14)), dim(th.purple)),
-        Span::styled(format!(" · {}", fit(&g.repo, 16)), dim(th.subtext0)),
-    ];
+    let mut spans: Vec<Span<'static>> = sec_spans(th, "⎇ GIT ");
+    spans.push(Span::styled(g.branch.clone(), dim(th.purple)));
     if g.dirty {
-        g2.push(Span::styled(" ●", dim(th.yellow)));
+        spans.push(Span::styled(" ●", dim(th.yellow)));
     }
+    spans.push(Span::styled(format!(" · {}", g.repo), dim(th.subtext0)));
     if g.ahead > 0 || g.behind > 0 {
-        g2.push(Span::styled(format!(" ↑{} ↓{}", g.ahead, g.behind), dim(th.subtext0)));
+        spans.push(Span::styled(format!(" ↑{} ↓{}", g.ahead, g.behind), dim(th.subtext0)));
     }
-    let commit = if g.commit.is_empty() {
-        "aucun commit".to_string()
-    } else {
-        g.commit.clone()
-    };
-    let mut diff_spans: Vec<Span<'static>> = vec![Span::styled(
+    spans.push(Span::styled(
         format!("  ±{} fichier{}", g.changed, if g.changed > 1 { "s" } else { "" }),
         dim(th.subtext1),
-    )];
+    ));
     if g.added > 0 {
-        diff_spans.push(Span::styled(format!(" · +{}", g.added), dim(th.green)));
+        spans.push(Span::styled(format!(" · +{}", g.added), dim(th.green)));
     }
     if g.removed > 0 {
-        diff_spans.push(Span::styled(format!(" −{}", g.removed), dim(th.red)));
+        spans.push(Span::styled(format!(" −{}", g.removed), dim(th.red)));
     }
     if g.changed == 0 {
-        diff_spans.push(Span::styled(" · propre", dim(th.green)));
+        spans.push(Span::styled(" · propre", dim(th.green)));
     }
-    put(
-        frame,
-        vec![
-            Line::from(g2),
-            Line::from(diff_spans),
-            Line::from(Span::styled(
-                format!("  {}", truncate(&commit, w.saturating_sub(2))),
-                dim(th.subtext0),
-            )),
-        ],
-        &mut y,
-    );
+    let commit = if g.commit.is_empty() { "aucun commit" } else { &g.commit };
+    spans.push(Span::styled(format!("  {}", truncate(commit, 60)), dim(th.subtext0)));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_bottom(frame: &mut Frame, area: Rect, app: &mut App) {
-    let cols = Layout::horizontal([
-        Constraint::Length(32),
-        Constraint::Length(34),
-        Constraint::Min(30),
-        Constraint::Length(32),
-    ])
-    .split(area);
-    draw_session_panel(frame, cols[0], app);
-    draw_helix(frame, cols[1], app);
-    draw_model_panel(frame, cols[2], app);
-    draw_git_panel(frame, cols[3], app);
+    // bandeau bas : hélice à gauche, carte SESSION à droite (position de l'ancienne carte GIT)
+    let cols = Layout::horizontal([Constraint::Min(40), Constraint::Length(34)]).split(area);
+    draw_helix(frame, cols[0], app);
+    draw_session_panel(frame, cols[1], app);
 }
 
 fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1641,23 +1527,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let input_lines = input_line_count(app, area.width.saturating_sub(4));
     let input_h = 2 + input_lines; // bordures + lignes wrappées
 
-    let bottom_h = 9u16.min(area.height.saturating_sub(14));
+    let bottom_h = 9u16.min(area.height.saturating_sub(16));
     let rows = Layout::vertical([
         Constraint::Min(12),
         Constraint::Length(bottom_h),
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Length(input_h),
         Constraint::Length(1),
     ])
     .split(area);
     let body = rows[0];
     let bottom = rows[1];
-    let input_area = rows[2];
-    let footer = rows[3];
+    let model_line = rows[2];
+    let git_line = rows[3];
+    let input_area = rows[4];
+    let footer = rows[5];
 
     let cols = Layout::horizontal([Constraint::Min(50), Constraint::Length(36)]).split(body);
 
     draw_chat(frame, cols[0], app);
     draw_bottom(frame, bottom, app);
+    draw_model_line(frame, model_line, app);
+    draw_git_line(frame, git_line, app);
 
     let n_proc = app.running_tools().len().min(5) as u16;
     let proc_h = if n_proc == 0 { 3 } else { n_proc + 3 };

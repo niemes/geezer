@@ -115,12 +115,13 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 │                                              │ activité (log)      │
 │                                              ├─────────────────────┤
 │                                              │ débit tok/s         │
-├──────────────┬───────────────┬───────────────┴─┬───────────────────┤
-│ SESSION      │ HÉLIX         │ MODÈLE          │ GIT               │
-│ sessions (▸) │ hélice ADN    │ contexte · mode │ branche · diff    │
-│ clic/Alt+←→  │ flux E/S      │ extensions      │ dernier commit    │
-├──────────────┴───────────────┴─────────────────┴───────────────────┤
-│ ✎ MESSAGE  ❯ …curseur…                          popup /commandes   │
+├──────────────────────────────────────────────┴─────────────────────┤
+│ HÉLIX · flux E/S (large, animé)        │ SESSION (sessions ▸,    │
+│                                        │  clic / Alt+←→)         │
+├────────────────────────────────────────┴────────────────────────────┤
+│ ◆ MODÈLE … provider · think · EFFORT · CONTEXTE [gauge] · MODE · EXT│
+│ ⎇ GIT branche · repo · ±fichiers +/− · dernier commit               │
+│ ✎ MESSAGE  ❯ …curseur…                              popup /commandes│
 ├────────────────────────────────────────────────────────────────────┤
 │ footer : raccourcis + session/provider/modèle                      │
 └────────────────────────────────────────────────────────────────────┘

@@ -105,10 +105,10 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 ## Layout
 
 ```
-┌ transcript (flex) ───────────────────────────┬ header box (36) ────┐
-│ messages user/assistant, markdown, code      │ logo GEEZER animé   │
-│ boîtes d'outils encadrées                    │ modèle · provider   │
-│ auto-scroll « suivi » / position lignes      │ statut + tok/s      │
+┌ transcript (flex) ───────────────────────────┬ sidebar droite (36)─┐
+│ messages user/assistant, markdown, code      │ header GEEZER       │
+│ boîtes d'outils encadrées                    │ modèle · statut     │
+│ auto-scroll « suivi » / position lignes      │ sparkline débit     │
 │                                              ├─────────────────────┤
 │                                              │ ⚙ processus (x tuer)│
 │                                              ├─────────────────────┤
@@ -116,10 +116,12 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 │                                              ├─────────────────────┤
 │                                              │ hélice ADN · E/S    │
 │                                              ├─────────────────────┤
+│                                              │ SESSION             │
+│                                              │  titre, id, tours   │
+│                                              │  SESSIONS ▸ clic    │
+│                                              ├─────────────────────┤
 │                                              │ débit tok/s         │
 ├──────────────────────────────────────────────┴─────────────────────┤
-│ SESSION : titre · id · temps · tours · SESSIONS (↑↓ Alt+←→, clic)  │
-├────────────────────────────────────────────────────────────────────┤
 │ ◆ MODÈLE … provider · think · EFFORT · CONTEXTE [gauge] · MODE · EXT│
 │ ⎇ GIT branche · repo · ±fichiers +/− · dernier commit               │
 │ ✎ MESSAGE  ❯ …curseur…                              popup /commandes│

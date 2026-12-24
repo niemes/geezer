@@ -15,7 +15,7 @@ use crate::git::{self, GitInfo};
 use crate::theme::Theme;
 
 /// Liste des raccourcis clavier (affichée par `/shortcut` et `/help`).
-const SHORTCUTS_HELP: &str = "Enter send · Shift+Enter/Ctrl+J new line · Tab complete / · ↑↓ history · Shift+Tab mode · Alt+↑↓ or Alt+←→ switch session (or click in the SESSION panel) · Alt+B hide/show sidebar · PgUp/PgDn or wheel scroll · drag mouse = select/copy · click tool box or Ctrl+O = full detail (↑↓ scroll, x kill tool, s stop turn) · PROCESSES panel = running shells/sub-agents (click = detail) · Ctrl+X stop · Ctrl+Y copy reply · Ctrl+C cancel / quit";
+const SHORTCUTS_HELP: &str = "Enter send · Shift+Enter/Ctrl+J new line · Tab complete / · ↑↓ history · Shift+Tab mode · Alt+↑↓ or Alt+←→ switch session (or click in the SESSION panel) · Alt+B hide/show sidebar · PgUp/PgDn or wheel scroll · drag mouse = select/copy · click tool box or Ctrl+O = full detail (↑↓ scroll, x kill tool, s stop turn) · PROCESSES panel = running shells/sub-agents (click a sub-agent to focus it and message it directly; click « main » or press Esc to return to the main session; click a shell for its detail) · Ctrl+X stop · Ctrl+Y copy reply · Ctrl+C cancel / quit";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DotStyle {
@@ -146,6 +146,7 @@ pub struct Picker {
     pub sel: usize,
 }
 
+#[derive(Clone)]
 pub struct PendingPermission {
     pub id: Value,
     pub title: String,
@@ -158,6 +159,51 @@ pub struct PendingPermission {
 pub struct ToolView {
     pub msg_idx: usize,
     pub scroll: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SubAgentStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+/// Sous-agent délégué par goose (session `subagent` liée à la session parente).
+#[derive(Clone)]
+pub struct SubAgent {
+    /// id de session du sous-agent
+    pub id: String,
+    /// tâche courte affichée dans PROCESSES
+    pub task: String,
+    /// tool call `delegate` d'origine
+    pub tool_id: String,
+    /// working directory du sous-agent (transmis au session/load)
+    pub cwd: String,
+    pub started_tick: u64,
+    pub finished_tick: Option<u64>,
+    pub status: SubAgentStatus,
+}
+
+/// Focus courant sur un sous-agent : le panneau principal affiche sa session,
+/// l'input lui est adressé. L'état de la session principale est mis de côté.
+pub struct SubAgentFocus {
+    pub id: String,
+    pub task: String,
+    pub parent_input: String,
+    pub parent_cursor: usize,
+    pub parent_queue: VecDeque<String>,
+    pub parent_permissions: VecDeque<PendingPermission>,
+    pub parent_prompt_in_flight: bool,
+    pub parent_follow: bool,
+    pub parent_scroll_back: usize,
+}
+
+/// Cible cliquable du panneau PROCESSES.
+#[derive(Clone)]
+pub enum ProcTarget {
+    Tool(usize),
+    SubAgent(String),
+    Main,
 }
 
 pub struct App {
@@ -241,9 +287,20 @@ pub struct App {
     pub pending_delete: Option<String>,
     /// Zones cliquables des lignes de session : (ligne, x début, x fin, index).
     pub sessions_hit: Vec<(u16, u16, u16, usize)>,
-    pub proc_hit: Vec<(u16, usize)>,
+    pub proc_hit: Vec<(u16, ProcTarget)>,
     /// Alt+B : sidebar droite masquée (la conversation occupe toute la largeur).
     pub sidebar_hidden: bool,
+
+    // Sous-agents (summon.delegate) : PROCESSES -> focus -> input direct
+    pub subagents: Vec<SubAgent>,
+    pub subagent_focus: Option<SubAgentFocus>,
+    /// zone cliquable « ← main » dans l'en-tête de la conversation
+    pub subagent_back_hit: Option<(u16, u16, u16)>,
+    /// rechargement périodique de la session du sous-agent pendant qu'il tourne
+    pub refreshing_subagent: bool,
+    pub refresh_backup: Vec<Msg>,
+    /// rafraîchissement final en attente (overlay outil ouvert pendant la fin)
+    pub pending_subagent_refresh: bool,
 }
 
 impl App {
@@ -337,6 +394,12 @@ impl App {
             sessions_hit: Vec::new(),
             proc_hit: Vec::new(),
             sidebar_hidden: false,
+            subagents: Vec::new(),
+            subagent_focus: None,
+            subagent_back_hit: None,
+            refreshing_subagent: false,
+            refresh_backup: Vec::new(),
+            pending_subagent_refresh: false,
         };
         if demo {
             app.seed_transcript();
@@ -426,7 +489,17 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.stream_idx.is_some() || self.tool_idx.is_some() || self.prompt_in_flight
+        self.stream_idx.is_some()
+            || self.tool_idx.is_some()
+            || self.prompt_in_flight
+            || self.focused_subagent()
+                .is_some_and(|a| a.status == SubAgentStatus::Running)
+    }
+
+    /// Sous-agent actuellement affiché dans le panneau principal.
+    pub fn focused_subagent(&self) -> Option<&SubAgent> {
+        let f = self.subagent_focus.as_ref()?;
+        self.subagents.iter().find(|a| a.id == f.id)
     }
 
     /// Phase courante de l'agent : "perm" | "tool" | "stream" | "thinking" | "idle".
@@ -867,6 +940,23 @@ impl App {
     /// `/new` : abandonne la session courante et repart sur une session vierge
     /// (l'écran d'accueil est réaffiché tant que la conversation est vide).
     pub fn new_session(&mut self) {
+        if let Some(f) = self.restore_parent_draft() {
+            let sub_running = self
+                .subagents
+                .iter()
+                .any(|a| a.status == SubAgentStatus::Running);
+            if (f.parent_prompt_in_flight || sub_running) && !self.replaying {
+                if let Some(tx) = &self.acp_tx {
+                    let _ = tx.send(AcpCmd::CancelSession(self.session.clone()));
+                }
+            }
+            self.replaying = false;
+            self.refreshing_subagent = false;
+            self.pending_subagent_refresh = false;
+            self.refresh_backup.clear();
+        }
+        self.subagents.clear();
+        self.session_before_load = None;
         let was_busy = self.is_busy() || !self.pending_permissions.is_empty();
         if was_busy {
             self.deny_all_permissions();
@@ -981,9 +1071,418 @@ impl App {
             .collect()
     }
 
+    /// Working directory de la session principale.
+    fn main_cwd(&self) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.id == self.session)
+            .map(|s| s.cwd.clone())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    fn reset_for_load(&mut self) {
+        self.msgs.clear();
+        self.tool_view = None;
+        self.stream_idx = None;
+        self.tool_idx = None;
+        self.tool_index.clear();
+        self.sel = None;
+    }
+
+    /// Quitte le focus sous-agent en récupérant le brouillon / la file / les
+    /// permissions mis de côté pour la session principale.
+    fn restore_parent_draft(&mut self) -> Option<SubAgentFocus> {
+        let f = self.subagent_focus.take()?;
+        self.input = f.parent_input.clone();
+        self.cursor = f.parent_cursor.min(self.input.len());
+        self.queue = f.parent_queue.clone();
+        self.pending_permissions = f.parent_permissions.clone();
+        self.history_idx = None;
+        Some(f)
+    }
+
+    /// Clic sur un sous-agent dans PROCESSES : sa session remplace le panneau
+    /// principal et l'input lui est adressé.
+    pub fn focus_subagent(&mut self, id: &str) {
+        let Some(sub) = self.subagents.iter().find(|a| a.id == id).cloned() else {
+            return;
+        };
+        if self.subagent_focus.as_ref().is_some_and(|f| f.id == id) {
+            return;
+        }
+        let (parent_input, parent_cursor, parent_queue, parent_permissions, parent_prompt_in_flight, parent_follow, parent_scroll_back) =
+            if let Some(f) = self.subagent_focus.take() {
+                (
+                    f.parent_input,
+                    f.parent_cursor,
+                    f.parent_queue,
+                    f.parent_permissions,
+                    f.parent_prompt_in_flight,
+                    f.parent_follow,
+                    f.parent_scroll_back,
+                )
+            } else {
+                (
+                    std::mem::take(&mut self.input),
+                    self.cursor,
+                    std::mem::take(&mut self.queue),
+                    std::mem::take(&mut self.pending_permissions),
+                    self.prompt_in_flight,
+                    self.follow,
+                    self.scroll_back,
+                )
+            };
+        self.subagent_focus = Some(SubAgentFocus {
+            id: id.to_string(),
+            task: sub.task.clone(),
+            parent_input,
+            parent_cursor,
+            parent_queue,
+            parent_permissions,
+            parent_prompt_in_flight,
+            parent_follow,
+            parent_scroll_back,
+        });
+        self.input_clear();
+        self.history_idx = None;
+        self.reset_for_load();
+        self.replaying = true;
+        self.refreshing_subagent = false;
+        self.pending_subagent_refresh = false;
+        self.prompt_in_flight = false;
+        self.follow = true;
+        self.scroll_back = 0;
+        let cwd = sub.cwd.clone();
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::LoadSession {
+                session_id: id.to_string(),
+                cwd,
+            });
+        }
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "↳",
+            accent: Accent::Yellow,
+            text: format!("sub-agent #{} · {}", id, truncate(&sub.task, 34)),
+        });
+    }
+
+    /// Retour au process principal : recharge la session principale et restitue
+    /// brouillon, file d'attente et permissions.
+    pub fn return_to_main(&mut self) {
+        // les permissions demandées pendant la vue sous-agent ne doivent pas être perdues
+        let child_permissions: VecDeque<PendingPermission> =
+            std::mem::take(&mut self.pending_permissions);
+        let Some(f) = self.restore_parent_draft() else {
+            self.pending_permissions = child_permissions;
+            return;
+        };
+        for p in child_permissions {
+            self.pending_permissions.push_back(p);
+        }
+        self.reset_for_load();
+        self.replaying = true;
+        self.refreshing_subagent = false;
+        self.pending_subagent_refresh = false;
+        self.prompt_in_flight = false;
+        self.follow = f.parent_follow;
+        self.scroll_back = f.parent_scroll_back;
+        let cwd = self.main_cwd();
+        let main = self.session.clone();
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::LoadSession {
+                session_id: main,
+                cwd,
+            });
+        }
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "↩",
+            accent: Accent::Aqua,
+            text: "back to main session".into(),
+        });
+    }
+
+    /// Recharge la session du sous-agent affiché (snapshot live pendant qu'il tourne).
+    /// Renvoie true si le rechargement a été lancé.
+    fn start_refresh_subagent(&mut self) -> bool {
+        let Some(f) = &self.subagent_focus else {
+            return false;
+        };
+        let sid = f.id.clone();
+        if self.replaying || self.prompt_in_flight || self.tool_view.is_some() {
+            return false;
+        }
+        self.pending_subagent_refresh = false;
+        self.refresh_backup = std::mem::take(&mut self.msgs);
+        self.reset_for_load();
+        self.replaying = true;
+        self.refreshing_subagent = true;
+        let cwd = self
+            .subagents
+            .iter()
+            .find(|a| a.id == sid)
+            .map(|a| a.cwd.clone())
+            .unwrap_or_else(|| self.main_cwd());
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::LoadSession {
+                session_id: sid,
+                cwd,
+            });
+        }
+        true
+    }
+
+    /// Un sous-agent encore « Running » quand le tour parent se termine a été
+    /// annulé (goose n'envoie pas de notice de fin pour une annulation).
+    fn fail_running_subagents(&mut self) {
+        let now = self.tick;
+        let mut changed = false;
+        for a in self.subagents.iter_mut() {
+            if a.status == SubAgentStatus::Running {
+                a.status = SubAgentStatus::Failed;
+                a.finished_tick = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.activity.push(Activity {
+                tick: now,
+                glyph: "✗",
+                accent: Accent::Red,
+                text: "sub-agent stopped".into(),
+            });
+        }
+    }
+
+    fn task_from_tool(t: &ToolInfo) -> String {
+        if let Ok(v) = serde_json::from_str::<Value>(&t.args) {
+            for key in ["instructions", "source", "resume"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        let first = s.lines().next().unwrap_or(s).trim();
+                        return truncate(first, 44);
+                    }
+                }
+            }
+        }
+        let a = t.args.trim();
+        if a.is_empty() {
+            "sub-agent".into()
+        } else {
+            truncate(a, 44)
+        }
+    }
+
+    fn subagent_cwd_from_tool(args: &str, main_cwd: &str) -> String {
+        if let Ok(v) = serde_json::from_str::<Value>(args) {
+            if let Some(wd) = v.get("working_dir").and_then(|x| x.as_str()) {
+                let p = if std::path::Path::new(wd).is_absolute() {
+                    std::path::PathBuf::from(wd)
+                } else {
+                    std::path::Path::new(main_cwd).join(wd)
+                };
+                if let Ok(c) = std::fs::canonicalize(&p) {
+                    return c.to_string_lossy().to_string();
+                }
+                return p.to_string_lossy().to_string();
+            }
+        }
+        main_cwd.to_string()
+    }
+
+    /// Enregistre un sous-agent à partir du `_meta.goose.subagentSessionId`
+    /// reçu sur la réponse de l'outil `delegate`.
+    fn note_subagent_from_tool(&mut self, tool_id: &str, sid: &str) {
+        let info = self
+            .tool_index
+            .get(tool_id)
+            .and_then(|&idx| self.msgs.get(idx))
+            .and_then(|m| m.tool.clone());
+        if self.subagents.iter().any(|a| a.id == sid) {
+            return;
+        }
+        let main_cwd = self.main_cwd();
+        let task = info
+            .as_ref()
+            .map(Self::task_from_tool)
+            .unwrap_or_else(|| "sub-agent".into());
+        let cwd = info
+            .as_ref()
+            .map(|t| Self::subagent_cwd_from_tool(&t.args, &main_cwd))
+            .unwrap_or_else(|| main_cwd.clone());
+        let status = if self.replaying || !self.prompt_in_flight {
+            // rejeu / session reprise : on ne sait pas s'il tourne encore
+            SubAgentStatus::Done
+        } else {
+            SubAgentStatus::Running
+        };
+        self.subagents.push(SubAgent {
+            id: sid.to_string(),
+            task: task.clone(),
+            tool_id: tool_id.to_string(),
+            cwd,
+            started_tick: self.tick,
+            finished_tick: if status == SubAgentStatus::Running {
+                None
+            } else {
+                Some(self.tick)
+            },
+            status,
+        });
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "↳",
+            accent: Accent::Yellow,
+            text: format!("sub-agent #{} · {}", sid, truncate(&task, 32)),
+        });
+    }
+
+    /// Notices goose « Running subagent … » / « Subagent … completed/failed ».
+    fn handle_subagent_notice(&mut self, text: &str) {
+        let text = text.trim();
+        let (mut status, rest, mut task): (SubAgentStatus, &str, Option<String>) =
+            if let Some(r) = text
+                .strip_prefix("Running subagent ")
+                .or_else(|| text.strip_prefix("Resuming subagent "))
+            {
+                (SubAgentStatus::Running, r, None)
+            } else if let Some(r) = text.strip_prefix("Subagent ") {
+                (SubAgentStatus::Done, r, None)
+            } else {
+                return;
+            };
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let id = parts.next().unwrap_or("").trim();
+        if id.is_empty() {
+            return;
+        }
+        let tail = parts.next().unwrap_or("").trim();
+        if status == SubAgentStatus::Done {
+            if tail.starts_with("failed") {
+                status = SubAgentStatus::Failed;
+            } else if !tail.starts_with("completed") {
+                return;
+            }
+        } else if let Some(t) = tail
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+        {
+            let t = t.trim();
+            if !t.is_empty() {
+                task = Some(truncate(t, 44));
+            }
+        }
+        let focused = self.subagent_focus.as_ref().is_some_and(|f| f.id == id);
+        let mut changed = false;
+        if let Some(a) = self.subagents.iter_mut().find(|a| a.id == id) {
+            if a.status != status {
+                a.status = status;
+                changed = true;
+            }
+            if status == SubAgentStatus::Running {
+                a.started_tick = self.tick;
+                a.finished_tick = None;
+            } else if a.finished_tick.is_none() {
+                a.finished_tick = Some(self.tick);
+            }
+            if let Some(t) = &task {
+                if a.task.is_empty() || a.task == "sub-agent" || status == SubAgentStatus::Running {
+                    a.task = t.clone();
+                }
+            }
+        } else {
+            let cwd = self.main_cwd();
+            self.subagents.push(SubAgent {
+                id: id.to_string(),
+                task: task.clone().unwrap_or_else(|| "sub-agent".into()),
+                tool_id: String::new(),
+                cwd,
+                started_tick: self.tick,
+                finished_tick: if status == SubAgentStatus::Running {
+                    None
+                } else {
+                    Some(self.tick)
+                },
+                status,
+            });
+            changed = true;
+        }
+        if focused {
+            if let (Some(f), Some(t)) = (self.subagent_focus.as_mut(), &task) {
+                if !t.is_empty() {
+                    f.task = t.clone();
+                }
+            }
+        }
+        if changed {
+            let text = match status {
+                SubAgentStatus::Running => {
+                    let label = self
+                        .subagents
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(|a| a.task.clone())
+                        .unwrap_or_default();
+                    format!("sub-agent #{} started · {}", id, truncate(&label, 30))
+                }
+                SubAgentStatus::Done => format!("sub-agent #{} completed", id),
+                SubAgentStatus::Failed => format!("sub-agent #{} failed", id),
+            };
+            let (glyph, accent) = match status {
+                SubAgentStatus::Running => ("↳", Accent::Yellow),
+                SubAgentStatus::Done => ("✓", Accent::Green),
+                SubAgentStatus::Failed => ("✗", Accent::Red),
+            };
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph,
+                accent,
+                text,
+            });
+        }
+        if focused && status != SubAgentStatus::Running && !self.replaying {
+            // récupère la fin du transcript puis envoie la file d'attente
+            self.pending_subagent_refresh = true;
+            self.start_refresh_subagent();
+        } else if focused {
+            self.flush_queue();
+        }
+    }
+
     /// Charge une session (reprise) par id. Un tour en cours est annulé au
     /// passage : changer de session n'est jamais bloqué (plus de « tour en cours »).
     pub fn load_session_by_id(&mut self, id: &str, title: Option<String>) {
+        let mut cancel_parent = false;
+        if let Some(f) = self.restore_parent_draft() {
+            let sub_running = self
+                .subagents
+                .iter()
+                .any(|a| a.status == SubAgentStatus::Running);
+            cancel_parent = f.parent_prompt_in_flight || sub_running;
+            // on quitte la vue sous-agent : pas de snapshot « avant chargement »
+            self.replaying = false;
+            self.refreshing_subagent = false;
+            self.session_before_load = None;
+            self.msgs.clear();
+            self.tool_view = None;
+            self.stream_idx = None;
+            self.tool_idx = None;
+            self.tool_index.clear();
+            self.pending_permissions.clear();
+            self.queue.clear();
+        }
+        self.subagents.clear();
+        self.refreshing_subagent = false;
+        self.pending_subagent_refresh = false;
+        self.refresh_backup.clear();
+        if cancel_parent {
+            if let Some(tx) = &self.acp_tx {
+                let _ = tx.send(AcpCmd::CancelSession(self.session.clone()));
+            }
+        }
         let was_busy = self.is_busy() || !self.pending_permissions.is_empty();
         if was_busy {
             // abandonne proprement le tour courant avant de charger l'autre session
@@ -1045,7 +1544,12 @@ impl App {
     }
 
     /// Alt+↑/↓ ou Alt+←/→ : session précédente / suivante, dans l'ordre exact de la sidebar.
+    /// Depuis un sous-agent, on revient d'abord sur la session principale.
     pub fn cycle_session(&mut self, delta: i32) {
+        if self.subagent_focus.is_some() {
+            self.return_to_main();
+            return;
+        }
         let list = self.sidebar_sessions(self.sessions.len().saturating_add(1));
         if list.is_empty() {
             return;
@@ -1065,6 +1569,9 @@ impl App {
         if let Some((_, title, id)) = list.get(idx).cloned() {
             if id != self.session {
                 self.load_session_by_id(&id, Some(title));
+            } else if self.subagent_focus.is_some() {
+                // clic sur la session principale marquée courante → retour au main
+                self.return_to_main();
             }
         }
     }
@@ -1332,6 +1839,27 @@ impl App {
     }
 
     pub fn begin_prompt(&mut self, text: String) {
+        // Focus sous-agent : tant qu'il tourne (ou qu'on est en train de recharger
+        // sa session), le message attend son tour au lieu d'être rejeté par ACP.
+        let sub_busy = self.subagent_focus.is_some()
+            && (self.replaying
+                || self
+                    .focused_subagent()
+                    .is_some_and(|a| a.status == SubAgentStatus::Running));
+        if self.prompt_in_flight || sub_busy {
+            self.queue.push_back(text.clone());
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "…",
+                accent: Accent::Subtext,
+                text: if self.subagent_focus.is_some() && !self.prompt_in_flight {
+                    format!("queued for sub-agent: {}", truncate(&text, 40))
+                } else {
+                    format!("queued: {}", truncate(&text, 40))
+                },
+            });
+            return;
+        }
         self.turns += 1;
         self.thinking_tokens = 0;
         self.msgs.push(Msg {
@@ -1342,21 +1870,15 @@ impl App {
         });
         self.follow = true;
         self.scroll_back = 0;
-        if self.prompt_in_flight {
-            self.queue.push_back(text.clone());
-            self.activity.push(Activity {
-                tick: self.tick,
-                glyph: "…",
-                accent: Accent::Subtext,
-                text: format!("queued: {}", truncate(&text, 40)),
-            });
-            return;
-        }
         self.activity.push(Activity {
             tick: self.tick,
             glyph: "✉",
             accent: Accent::Orange,
-            text: format!("user: {}", truncate(&text, 48)),
+            text: if self.subagent_focus.is_some() {
+                format!("→ sub-agent: {}", truncate(&text, 40))
+            } else {
+                format!("user: {}", truncate(&text, 48))
+            },
         });
         self.send_prompt_now(text);
     }
@@ -1368,6 +1890,23 @@ impl App {
         }
     }
 
+    /// Envoie le prochain message en file d'attente si la cible est libre.
+    fn flush_queue(&mut self) {
+        if self.queue.is_empty() || self.prompt_in_flight || self.replaying {
+            return;
+        }
+        if self.subagent_focus.is_some()
+            && self
+                .focused_subagent()
+                .is_some_and(|a| a.status == SubAgentStatus::Running)
+        {
+            return;
+        }
+        if let Some(next) = self.queue.pop_front() {
+            self.begin_prompt(next);
+        }
+    }
+
     fn busy_sending(&self) -> bool {
         self.prompt_in_flight
     }
@@ -1376,7 +1915,18 @@ impl App {
         self.deny_all_permissions();
         self.queue.clear();
         if let Some(tx) = &self.acp_tx {
-            let _ = tx.send(AcpCmd::Cancel);
+            if self.subagent_focus.is_some()
+                && self
+                    .focused_subagent()
+                    .is_some_and(|a| a.status == SubAgentStatus::Running)
+            {
+                // le sous-agent tourne dans le tour de la session parente :
+                // annuler la session parente arrête le sous-agent
+                let _ = tx.send(AcpCmd::CancelSession(self.session.clone()));
+                self.fail_running_subagents();
+            } else {
+                let _ = tx.send(AcpCmd::Cancel);
+            }
         }
         self.activity.push(Activity {
             tick: self.tick,
@@ -1535,7 +2085,12 @@ impl App {
                 self.request_sessions(false);
             }
             AcpEvent::Title(t) => {
-                self.session_title = t;
+                if self.subagent_focus.is_none() {
+                    self.session_title = t;
+                }
+            }
+            AcpEvent::Notice { session: _, text } => {
+                self.handle_subagent_notice(&text);
             }
             AcpEvent::Commands(cmds) => {
                 self.commands = cmds;
@@ -1593,7 +2148,10 @@ impl App {
                     text: format!("tool {}", truncate(&title, 44)),
                 });
             }
-            AcpEvent::ToolUpdate { id, status, output, live } => {
+            AcpEvent::ToolUpdate { id, status, output, live, subagent } => {
+                if let Some(sid) = subagent {
+                    self.note_subagent_from_tool(&id, &sid);
+                }
                 if let Some(&idx) = self.tool_index.get(&id) {
                     if let Some(t) = self.msgs[idx].tool.as_mut() {
                         for line in live {
@@ -1653,6 +2211,11 @@ impl App {
             }
             AcpEvent::PromptDone { stop_reason, input, output } => {
                 self.prompt_in_flight = false;
+                if self.subagent_focus.is_none() {
+                    // un sous-agent encore marqué « running » à la fin du tour parent
+                    // a été annulé (pas de notice de fin dans ce cas)
+                    self.fail_running_subagents();
+                }
                 if let Some(idx) = self.stream_idx.take() {
                     self.msgs[idx].streaming = false;
                 }
@@ -1670,15 +2233,7 @@ impl App {
                     text: txt,
                 });
                 self.request_sessions(false);
-                if let Some(next) = self.queue.pop_front() {
-                    self.activity.push(Activity {
-                        tick: self.tick,
-                        glyph: "✉",
-                        accent: Accent::Orange,
-                        text: format!("queue → {}", truncate(&next, 44)),
-                    });
-                    self.send_prompt_now(next);
-                }
+                self.flush_queue();
             }
             AcpEvent::Permission {
                 id,
@@ -1686,10 +2241,25 @@ impl App {
                 tool_call_id,
                 command,
                 options,
+                session,
             } => {
                 // Demande provenant d'un tour qu'on vient d'abandonner (changement
                 // de session) : on refuse tout de suite au lieu de laisser un modal.
-                if self.replaying || !self.prompt_in_flight {
+                // En vue sous-agent, les demandes du sous-agent sont forwardées sur
+                // la session parente : on les accepte aussi.
+                let focused_id = self.subagent_focus.as_ref().map(|f| f.id.clone());
+                let relevant = match &focused_id {
+                    Some(fid) => {
+                        session.is_empty() || session == *fid || session == self.session
+                    }
+                    None => session.is_empty() || session == self.session,
+                };
+                let stale = if focused_id.is_some() {
+                    !relevant || (self.replaying && !self.refreshing_subagent)
+                } else {
+                    !relevant || self.replaying || !self.prompt_in_flight
+                };
+                if stale {
                     let pick = options
                         .iter()
                         .find(|(_, _, kind)| {
@@ -1782,6 +2352,9 @@ impl App {
                 self.request_sessions(false);
             }
             AcpEvent::ReplayDone => {
+                let refresh = self.refreshing_subagent;
+                self.refreshing_subagent = false;
+                self.refresh_backup.clear();
                 self.replaying = false;
                 self.session_before_load = None;
                 self.prompt_in_flight = false;
@@ -1792,18 +2365,41 @@ impl App {
                     m.streaming = false;
                 }
                 self.tool_idx = None;
-                self.follow = true;
-                self.scroll_back = 0;
-                self.activity.push(Activity {
-                    tick: self.tick,
-                    glyph: "⟲",
-                    accent: Accent::Aqua,
-                    text: format!("session #{} resumed", self.session),
-                });
-                self.request_sessions(false);
+                if !refresh {
+                    self.follow = true;
+                    self.scroll_back = 0;
+                    if self.subagent_focus.is_none() {
+                        self.activity.push(Activity {
+                            tick: self.tick,
+                            glyph: "⟲",
+                            accent: Accent::Aqua,
+                            text: format!("session #{} resumed", self.session),
+                        });
+                        self.request_sessions(false);
+                    }
+                }
+                // messages mis en file pendant le rejeu / pendant que le sous-agent tournait
+                self.flush_queue();
             }
             AcpEvent::Error(e) => {
                 self.prompt_in_flight = false;
+                if self.refreshing_subagent {
+                    // simple rafraîchissement du sous-agent : on restaure l'écran précédent
+                    self.refreshing_subagent = false;
+                    self.pending_subagent_refresh = false;
+                    self.replaying = false;
+                    if self.msgs.is_empty() {
+                        self.msgs = std::mem::take(&mut self.refresh_backup);
+                    }
+                    self.activity.push(Activity {
+                        tick: self.tick,
+                        glyph: "✗",
+                        accent: Accent::Red,
+                        text: truncate(&e, 44),
+                    });
+                    return;
+                }
+                let failed_child_load = self.subagent_focus.is_some() && self.replaying;
                 self.replaying = false;
                 // échec de session/load : on revient sur la session précédente
                 if let Some((sid, title, msgs)) = self.session_before_load.take() {
@@ -1825,12 +2421,38 @@ impl App {
                     accent: Accent::Red,
                     text: truncate(&e, 44),
                 });
+                if failed_child_load {
+                    // impossible de charger la session du sous-agent : retour au main
+                    self.return_to_main();
+                } else if self.subagent_focus.is_none() && !self.replaying {
+                    self.fail_running_subagents();
+                }
             }
         }
     }
 
     pub fn advance(&mut self) {
         self.tick += 1;
+
+        // Vue sous-agent pendant qu'il tourne : on recharge sa session toutes
+        // les ~0,8 s (le serveur ACP ne streame pas les sous-agents en direct).
+        if !self.demo && self.subagent_focus.is_some() && !self.replaying {
+            let running = self
+                .focused_subagent()
+                .is_some_and(|a| a.status == SubAgentStatus::Running);
+            if self.pending_subagent_refresh
+                && !self.prompt_in_flight
+                && self.tool_view.is_none()
+            {
+                self.start_refresh_subagent();
+            } else if running
+                && self.tick % 24 == 0
+                && !self.prompt_in_flight
+                && self.tool_view.is_none()
+            {
+                self.start_refresh_subagent();
+            }
+        }
 
         // Streaming mot par mot (1 mot tous les 2 ticks) — uniquement en démo.
         if self.demo && self.tick % 2 == 0 {
@@ -1908,6 +2530,82 @@ impl App {
         } else {
             self.demo_wait = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(Theme::terminal(), true, false, DotStyle::Mix)
+    }
+
+    #[test]
+    fn notice_creates_and_completes_subagent() {
+        let mut app = demo_app();
+        app.handle_subagent_notice("Running subagent 20261224_70 (Research the API)");
+        let a = app
+            .subagents
+            .iter()
+            .find(|a| a.id == "20261224_70")
+            .expect("subagent created");
+        assert_eq!(a.status, SubAgentStatus::Running);
+        assert_eq!(a.task, "Research the API");
+        app.handle_subagent_notice("Subagent 20261224_70 completed\n\n{\"summary\":\"ok\"}");
+        let a = app.subagents.iter().find(|a| a.id == "20261224_70").unwrap();
+        assert_eq!(a.status, SubAgentStatus::Done);
+        assert!(a.finished_tick.is_some());
+        app.handle_subagent_notice("Subagent 20261224_71 failed: boom");
+        let a = app.subagents.iter().find(|a| a.id == "20261224_71").unwrap();
+        assert_eq!(a.status, SubAgentStatus::Failed);
+    }
+
+    #[test]
+    fn focus_and_return_restore_parent_draft() {
+        let mut app = demo_app();
+        app.subagents.push(SubAgent {
+            id: "sub-1".into(),
+            task: "Do things".into(),
+            tool_id: "tool-1".into(),
+            cwd: "/tmp".into(),
+            started_tick: 0,
+            finished_tick: Some(1),
+            status: SubAgentStatus::Done,
+        });
+        app.input_set("draft for main".into());
+        app.queue.push_back("queued for main".into());
+        app.focus_subagent("sub-1");
+        assert!(app.subagent_focus.is_some());
+        assert!(app.input.is_empty());
+        assert!(app.queue.is_empty());
+        assert!(app.msgs.is_empty());
+        app.input_set("draft for sub".into());
+        app.return_to_main();
+        assert!(app.subagent_focus.is_none());
+        assert_eq!(app.input, "draft for main");
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue.front().unwrap(), "queued for main");
+    }
+
+    #[test]
+    fn prompt_while_subagent_running_is_queued() {
+        let mut app = demo_app();
+        app.real = true;
+        app.subagents.push(SubAgent {
+            id: "sub-1".into(),
+            task: "Do things".into(),
+            tool_id: "tool-1".into(),
+            cwd: "/tmp".into(),
+            started_tick: 0,
+            finished_tick: None,
+            status: SubAgentStatus::Running,
+        });
+        app.focus_subagent("sub-1");
+        app.replaying = false;
+        app.begin_prompt("hello sub".into());
+        assert!(app.queue.contains(&"hello sub".to_string()));
+        assert!(app.msgs.is_empty(), "queued message is not shown twice");
     }
 }
 

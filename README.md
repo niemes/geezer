@@ -44,6 +44,7 @@ The current working directory is the workspace.
 
 - **Type**: `Enter` sends · `Shift+Enter` / `Ctrl+J` newline · `↑↓` history · `/` slash commands (`/model`, `/provider`, `/resume`, `/sessions`, `/new`, `/clear`, `/copy`, `/help`, `/quit`).
 - **Sessions**: click a session in the SESSION panel, or `Alt+↑/↓` (and `Alt+←/→` when the input is empty).
+- **Sub-agents**: when goose delegates to a sub-agent (`summon.delegate`), it shows up in `PROCESSES` with a live status. Click it to replace the main panel with the sub-agent's session (clearly marked `SUB-AGENT`); your messages go straight to that sub-agent (they queue while it is still running and are sent as soon as it finishes). Return to the main process with `Esc`, the clickable `← main (Esc)` badge, the `main` row in `PROCESSES`, or by clicking the main session in the `SESSION` panel.
 - **Sidebar**: `Alt+B` shows/hides it.
 - **Scroll & copy**: `PgUp`/`PgDn` or mouse wheel; drag in the conversation to copy.
 - **Tools & permissions**: click a tool box or `Ctrl+O` for full output; in approval mode answer `y` allow / `a` always / `n` deny.

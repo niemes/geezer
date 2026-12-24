@@ -3,10 +3,13 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Sparkline};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Sparkline};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{Accent, App, DotStyle, Msg, PickerKind, Role, ToolInfo, ToolStatus, truncate};
+use crate::app::{
+    Accent, App, DotStyle, Msg, PickerKind, ProcTarget, Role, SubAgentStatus, ToolInfo, ToolStatus,
+    truncate,
+};
 use crate::theme::Theme;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1073,16 +1076,38 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" ↑ scrolled {} lines ", app.scroll_back)
     };
-    let mut title = vec![
-        Span::styled(" ◉ ", dim(th.aqua)),
-        Span::styled("CONVERSATION", bold(th.text)),
-    ];
-    if !app.session_title.is_empty() {
-        title.push(Span::styled(
-            format!(" · {}", truncate(&app.session_title, 34)),
-            dim(th.subtext0),
-        ));
-    }
+    app.subagent_back_hit = None;
+    let title = if let Some(f) = &app.subagent_focus {
+        let state = match app.focused_subagent().map(|a| a.status) {
+            Some(SubAgentStatus::Running) => format!(" {} ", spinner(app.tick)),
+            Some(SubAgentStatus::Done) => " ✓ ".to_string(),
+            Some(SubAgentStatus::Failed) => " ✗ ".to_string(),
+            None => String::new(),
+        };
+        vec![
+            Span::styled(" ↳ ", bold(th.yellow)),
+            Span::styled("SUB-AGENT", bold(th.yellow)),
+            Span::styled(state, bold(th.yellow)),
+            Span::styled(format!(" · #{}", f.id), dim(th.subtext0)),
+            Span::styled(
+                format!(" · {}", truncate(&f.task, 36)),
+                dim(th.subtext1),
+            ),
+        ]
+    } else {
+        let mut t = vec![
+            Span::styled(" ◉ ", dim(th.aqua)),
+            Span::styled("CONVERSATION", bold(th.text)),
+        ];
+        if !app.session_title.is_empty() {
+            t.push(Span::styled(
+                format!(" · {}", truncate(&app.session_title, 34)),
+                dim(th.subtext0),
+            ));
+        }
+        t
+    };
+
     // Pas de cadre autour de la conversation : le titre reste sur la première
     // ligne (état de suivi à droite) et l'indicateur de position sur la
     // dernière, le transcript garde la même hauteur que sous l'ancien cadre.
@@ -1113,8 +1138,14 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     if head.height > 0 {
         // l'état de suivi a sa place réservée à droite pour ne pas recouvrir le titre
         let follow_w = (UnicodeWidthStr::width(follow_txt.as_str()) as u16).min(head.width);
+        let back_txt = " ← main (Esc) ";
+        let back_w = if app.subagent_focus.is_some() {
+            (UnicodeWidthStr::width(back_txt) as u16).min(head.width)
+        } else {
+            0
+        };
         let title_area = Rect {
-            width: head.width.saturating_sub(follow_w),
+            width: head.width.saturating_sub(follow_w + back_w),
             ..head
         };
         frame.render_widget(Paragraph::new(Line::from(title)), title_area);
@@ -1127,6 +1158,25 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
             Paragraph::new(Line::from(Span::styled(follow_txt, dim(th.overlay0)))).right_aligned(),
             follow_area,
         );
+        if back_w > 0 {
+            let bx = head.x + head.width - follow_w - back_w;
+            let back_area = Rect {
+                x: bx,
+                width: back_w,
+                ..head
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    back_txt,
+                    Style::default()
+                        .fg(th.on_accent)
+                        .bg(th.aqua)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                back_area,
+            );
+            app.subagent_back_hit = Some((head.y, bx, bx + back_w));
+        }
     }
 
     // Conversation vide (ouverture, /clear) : écran d'accueil avec le logo.
@@ -1193,40 +1243,124 @@ fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(block, area);
     app.proc_hit.clear();
 
+    let focused_id = app.subagent_focus.as_ref().map(|f| f.id.clone());
     let runs = app.running_tools();
-    let mut hits: Vec<(u16, usize)> = Vec::new();
+    let subs: Vec<crate::app::SubAgent> = {
+        let mut v: Vec<_> = app.subagents.clone();
+        v.sort_by_key(|a| {
+            (
+                a.status != SubAgentStatus::Running,
+                std::cmp::Reverse(a.started_tick),
+            )
+        });
+        v
+    };
+    let mut hits: Vec<(u16, ProcTarget)> = Vec::new();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let inner_w = inner.width as usize;
-    if runs.is_empty() {
+    let max_lines = inner.height as usize;
+    // vue sous-agent : « main » en tête, cliquable pour revenir au process principal
+    if focused_id.is_some() && max_lines > 0 {
+        let title = if app.session_title.is_empty() {
+            format!("session #{}", app.session)
+        } else {
+            app.session_title.clone()
+        };
+        let label = truncate(
+            &format!("main · {}", title),
+            inner_w.saturating_sub(6),
+        );
+        lines.push(Line::from(vec![
+            Span::styled(" ◉ ", bold(th.aqua)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(th.aqua)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        hits.push((inner.y + lines.len() as u16 - 1, ProcTarget::Main));
+    }
+    for (mi, t) in runs.iter() {
+        if lines.len() >= max_lines {
+            break;
+        }
+        let pending = app.tool_pending_permission(&t.id);
+        let (mark, col) = if pending {
+            ("⏸", th.yellow)
+        } else {
+            (spinner(app.tick), th.yellow)
+        };
+        let elapsed = fmt_secs(app.tick.saturating_sub(t.started_tick));
+        let kind = if t.ext == "developer" && t.name == "shell" {
+            "shell".to_string()
+        } else {
+            format!("{}.{}", t.ext, t.name)
+        };
+        let label = truncate(
+            &format!("{} · {}", kind, t.args),
+            inner_w.saturating_sub(14),
+        );
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {mark} "), dim(col)),
+            Span::styled(format!("{elapsed} "), dim(th.subtext0)),
+            Span::styled(label, dim(if pending { th.yellow } else { th.text })),
+        ]));
+        hits.push((inner.y + lines.len() as u16 - 1, ProcTarget::Tool(*mi)));
+    }
+    for a in &subs {
+        if lines.len() >= max_lines {
+            break;
+        }
+        let focused = focused_id.as_deref() == Some(a.id.as_str());
+        let (mark, col) = match a.status {
+            SubAgentStatus::Running => (spinner(app.tick), th.yellow),
+            SubAgentStatus::Done => ("✓", th.green),
+            SubAgentStatus::Failed => ("✗", th.red),
+        };
+        let end = a.finished_tick.unwrap_or(app.tick);
+        let elapsed = fmt_secs(end.saturating_sub(a.started_tick));
+        let label = truncate(
+            &format!("sub-agent · {}", a.task),
+            inner_w.saturating_sub(14),
+        );
+        if focused {
+            // surbrillance pleine ligne : c'est le sous-agent affiché dans le panneau principal
+            let hi = Style::default()
+                .fg(th.on_accent)
+                .bg(th.yellow)
+                .add_modifier(Modifier::BOLD);
+            let pad = inner_w.saturating_sub(
+                3 + 2 + elapsed.chars().count() + 1 + label.chars().count(),
+            );
+            lines.push(Line::from(vec![
+                Span::styled(" ▸ ", hi),
+                Span::styled(format!("{mark} "), hi),
+                Span::styled(format!("{elapsed} "), hi),
+                Span::styled(label, hi),
+                Span::styled(" ".repeat(pad), hi),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {mark} "), dim(col)),
+                Span::styled(format!("{elapsed} "), dim(th.subtext0)),
+                Span::styled(
+                    label,
+                    dim(if a.status == SubAgentStatus::Running {
+                        th.text
+                    } else {
+                        th.subtext0
+                    }),
+                ),
+            ]));
+        }
+        hits.push((inner.y + lines.len() as u16 - 1, ProcTarget::SubAgent(a.id.clone())));
+    }
+    if lines.is_empty() {
         lines.push(Line::from(Span::styled(
             "  no running shells / sub-agents",
             dim(th.overlay0),
         )));
-    } else {
-        for (mi, t) in runs.iter().take(5) {
-            let pending = app.tool_pending_permission(&t.id);
-            let (mark, col) = if pending {
-                ("⏸", th.yellow)
-            } else {
-                (spinner(app.tick), th.yellow)
-            };
-            let elapsed = fmt_secs(app.tick.saturating_sub(t.started_tick));
-            let kind = if t.ext == "developer" && t.name == "shell" {
-                "shell".to_string()
-            } else {
-                format!("{}.{}", t.ext, t.name)
-            };
-            let label = truncate(
-                &format!("{} · {}", kind, t.args),
-                inner_w.saturating_sub(14),
-            );
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {mark} "), dim(col)),
-                Span::styled(format!("{elapsed} "), dim(th.subtext0)),
-                Span::styled(label, dim(if pending { th.yellow } else { th.text })),
-            ]));
-            hits.push((inner.y + lines.len() as u16 - 1, *mi));
-        }
     }
     app.proc_hit = hits;
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1366,7 +1500,8 @@ fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
         .title(Line::from(vec![
             Span::styled(" ◆ ", dim(th.aqua)),
             Span::styled("MODEL", bold(th.text)),
-        ]));
+        ]))
+        .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let w = inner.width as usize;
@@ -1389,7 +1524,10 @@ fn draw_model_panel(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
+    let sub_focus = app.subagent_focus.as_ref();
     let border_col = if app.pending_permission().is_some() {
+        th.yellow
+    } else if sub_focus.is_some() {
         th.yellow
     } else if app.input.starts_with('/') {
         th.yellow
@@ -1398,12 +1536,23 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else {
         th.border
     };
-    // Titre haut : « ✎ MESSAGE » (les infos git sont sur la ligne du bas).
-    let left = vec![
-        Span::styled(" ✎ ", bold(th.aqua)),
-        Span::styled("MESSAGE", bold(th.text)),
-        Span::styled(" ", Style::default()),
-    ];
+    // Titre haut : « ✎ MESSAGE » ou « ↳ SUB-AGENT » quand on écrit au sous-agent.
+    let left = if let Some(f) = sub_focus {
+        vec![
+            Span::styled(" ↳ ", bold(th.yellow)),
+            Span::styled("MESSAGE → SUB-AGENT", bold(th.yellow)),
+            Span::styled(
+                format!(" #{} ", truncate(&f.id, 16)),
+                dim(th.subtext0),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(" ✎ ", bold(th.aqua)),
+            Span::styled("MESSAGE", bold(th.text)),
+            Span::styled(" ", Style::default()),
+        ]
+    };
 
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1414,10 +1563,22 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let text_w = (inner.width as usize).saturating_sub(2).max(1);
 
     if app.input.is_empty() {
+        let placeholder = if let Some(f) = sub_focus {
+            format!(
+                "Message to sub-agent #{}… (Esc or click « ← main » to go back)",
+                truncate(&f.id, 18)
+            )
+        } else if app.real && acp_embedded() {
+            "Write a message to goose… (embedded goose)".to_string()
+        } else if app.real {
+            "Write a message to goose… (goose acp)".to_string()
+        } else {
+            "Write a message to goose…".to_string()
+        };
         let spans = vec![
-            Span::styled("❯ ", bold(th.aqua)),
+            Span::styled("❯ ", bold(if sub_focus.is_some() { th.yellow } else { th.aqua })),
             Span::styled(
-                if app.real && acp_embedded() { "Write a message to goose… (embedded goose)" } else if app.real { "Write a message to goose… (goose acp)" } else { "Write a message to goose…" },
+                placeholder,
                 Style::default().fg(th.subtext0).add_modifier(Modifier::ITALIC),
             ),
         ];
@@ -1814,7 +1975,11 @@ fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
 /// accessibles via la commande `/shortcut`).
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let right = format!(" session #{} ", fit(&app.session, 14));
+    let right = if let Some(f) = &app.subagent_focus {
+        format!(" ↳ sub-agent #{} · Esc ← main ", fit(&f.id, 14))
+    } else {
+        format!(" session #{} ", fit(&app.session, 14))
+    };
     let total = area.width as usize;
     let rw = UnicodeWidthStr::width(right.as_str());
     let max_left = total.saturating_sub(rw + 1);
@@ -2297,5 +2462,56 @@ mod tests {
         assert!(screen.contains("line 7"), "scrolled page starts at line 7:\n{screen}");
         assert!(!screen.contains("line 6"), "line 6 should be scrolled out:\n{screen}");
         assert!(screen.contains("7–12/12 lines"), "scroll indicator missing:\n{screen}");
+    }
+
+    #[test]
+    fn subagent_focus_is_marked_and_has_back_affordances() {
+        use crate::app::{SubAgent, SubAgentFocus, SubAgentStatus};
+        let th = Theme::terminal();
+        let mut app = App::new(th, true, false, DotStyle::Mix);
+        app.subagents.push(SubAgent {
+            id: "20261224_70".into(),
+            task: "Research the API".into(),
+            tool_id: "tool-1".into(),
+            cwd: "/tmp".into(),
+            started_tick: 0,
+            finished_tick: None,
+            status: SubAgentStatus::Running,
+        });
+        app.subagent_focus = Some(SubAgentFocus {
+            id: "20261224_70".into(),
+            task: "Research the API".into(),
+            parent_input: String::new(),
+            parent_cursor: 0,
+            parent_queue: Default::default(),
+            parent_permissions: Default::default(),
+            parent_prompt_in_flight: false,
+            parent_follow: true,
+            parent_scroll_back: 0,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 42)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for row in 0..42 {
+            for col in 0..140 {
+                screen.push_str(buf.cell((col, row)).unwrap().symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("SUB-AGENT"), "sub-agent marker missing:\n{screen}");
+        assert!(screen.contains("← main (Esc)"), "back chip missing:\n{screen}");
+        assert!(screen.contains("MESSAGE → SUB-AGENT"), "input not marked:\n{screen}");
+        assert!(screen.contains("sub-agent · "), "process row missing:\n{screen}");
+        assert!(screen.contains("▸"), "focused sub-agent marker missing:\n{screen}");
+        assert!(screen.contains("main ·"), "main row missing:\n{screen}");
+        assert!(app.subagent_back_hit.is_some(), "back chip must be clickable");
+        assert!(app.proc_hit.iter().any(|(_, t)| matches!(t, ProcTarget::Main)));
+        assert!(app
+            .proc_hit
+            .iter()
+            .any(|(_, t)| matches!(t, ProcTarget::SubAgent(id) if id == "20261224_70")));
     }
 }

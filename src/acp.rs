@@ -65,6 +65,15 @@ pub enum AcpEvent {
         status: String,
         output: Vec<String>,
         live: Vec<String>,
+        /// id de session du sous-agent, fourni par goose sur la réponse `delegate`
+        subagent: Option<String>,
+    },
+    /// Notification de statut goose (custom notification) : « Running subagent … »,
+    /// « Subagent … completed », etc. Toujours transmise, même si la session
+    /// émettrice n'est pas celle qui est affichée.
+    Notice {
+        session: String,
+        text: String,
     },
     Usage {
         used: u64,
@@ -86,6 +95,8 @@ pub enum AcpEvent {
         command: Option<String>,
         /// (optionId, name, kind)
         options: Vec<(String, String, String)>,
+        /// session qui demande la permission (la session parente pour un sous-agent)
+        session: String,
     },
     Error(String),
     UserText(String),
@@ -99,6 +110,8 @@ pub enum AcpCmd {
     Prompt(String),
     Permission { id: Value, option_id: String },
     Cancel,
+    /// Annule une session précise (utilisé pour arrêter le tour parent d'un sous-agent).
+    CancelSession(String),
     NewSession,
     ListSessions,
     LoadSession { session_id: String, cwd: String },
@@ -258,12 +271,29 @@ fn parse_update(update: &Value, ev_tx: &Sender<AcpEvent>) {
                     }
                 }
             }
+            let subagent = update
+                .pointer("/_meta/goose/subagentSessionId")
+                .and_then(|x| x.as_str())
+                .filter(|x| !x.is_empty())
+                .map(|x| x.to_string());
             let _ = ev_tx.send(AcpEvent::ToolUpdate {
                 id,
                 status,
                 output,
                 live,
+                subagent,
             });
+        }
+        "status_message" => {
+            if let Some(text) = update
+                .pointer("/status/message")
+                .and_then(|x| x.as_str())
+            {
+                let _ = ev_tx.send(AcpEvent::Notice {
+                    session: String::new(),
+                    text: text.to_string(),
+                });
+            }
         }
         "usage_update" => {
             let used = update.get("used").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -588,8 +618,39 @@ fn protocol_loop(
                                 parse_update(update, &ev_tx);
                             }
                         }
+                        "_goose/unstable/session/update" => {
+                            // notifications custom goose (statuts, notices de sous-agents…)
+                            // transmises même si la session émettrice n'est pas affichée
+                            let sid = v
+                                .pointer("/params/sessionId")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(update) = v.pointer("/params/update") {
+                                if update
+                                    .get("sessionUpdate")
+                                    .and_then(|x| x.as_str())
+                                    .is_some_and(|k| k == "status_message")
+                                {
+                                    if let Some(text) = update
+                                        .pointer("/status/message")
+                                        .and_then(|x| x.as_str())
+                                    {
+                                        let _ = ev_tx.send(AcpEvent::Notice {
+                                            session: sid.clone(),
+                                            text: text.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         "session/request_permission" => {
                             let req_id = v.get("id").cloned().unwrap_or(Value::Null);
+                            let perm_session = v
+                                .pointer("/params/sessionId")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             let title = v
                                 .pointer("/params/toolCall/title")
                                 .and_then(|t| t.as_str())
@@ -627,6 +688,7 @@ fn protocol_loop(
                                 tool_call_id,
                                 command,
                                 options,
+                                session: perm_session,
                             });
                         }
                         _ => {}
@@ -731,7 +793,8 @@ fn protocol_loop(
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false
+                    "terminal": false,
+                    "_meta": {"goose": {"customNotifications": true}}
                 }
             }
         }),
@@ -895,6 +958,15 @@ fn protocol_loop(
                         }),
                     );
                 }
+            }
+            AcpCmd::CancelSession(sid) => {
+                write_json(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0", "method": "session/cancel",
+                        "params": {"sessionId": sid}
+                    }),
+                );
             }
         }
     }

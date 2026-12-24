@@ -28,7 +28,7 @@ use crossterm::style::Print;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend, TestBackend};
 
-use app::{App, DotStyle};
+use app::{App, DotStyle, ProcTarget};
 use palette::Palette;
 use theme::Theme;
 
@@ -367,6 +367,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 app.sel = None;
             } else if !app.input.is_empty() {
                 app.input_clear();
+            } else if app.subagent_focus.is_some() {
+                // retour naturel au process principal depuis un sous-agent
+                app.return_to_main();
             } else if !app.demo && app.is_busy() {
                 app.cancel_prompt();
             } else {
@@ -507,9 +510,20 @@ fn handle_mouse(app: &mut App, m: crossterm::event::MouseEvent) {
                 }
                 return;
             }
-            // clic sur un processus en cours → ouvrir le détail (avec x pour tuer)
-            if let Some(&(_, mi)) = app.proc_hit.iter().find(|(y, _)| *y == m.row) {
-                app.open_tool_view(mi);
+            // clic sur le badge « ← main » de l'en-tête → retour au process principal
+            if let Some((y, x0, x1)) = app.subagent_back_hit {
+                if m.row == y && m.column >= x0 && m.column < x1 {
+                    app.return_to_main();
+                    return;
+                }
+            }
+            // clic dans PROCESSES : sous-agent → focus, « main » → retour, outil → détail
+            if let Some((_, target)) = app.proc_hit.iter().find(|(y, _)| *y == m.row).cloned() {
+                match target {
+                    ProcTarget::Tool(mi) => app.open_tool_view(mi),
+                    ProcTarget::SubAgent(id) => app.focus_subagent(&id),
+                    ProcTarget::Main => app.return_to_main(),
+                }
                 return;
             }
             let p = (m.column, m.row);

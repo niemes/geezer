@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 
 use serde_json::Value;
 
-use crate::acp::{AcpCmd, AcpEvent, ConfigState, SessionEntry};
+use crate::acp::{self, AcpCmd, AcpEvent, ConfigState, SessionEntry};
 use crate::git::{self, GitInfo};
 use crate::theme::Theme;
 
@@ -231,6 +231,11 @@ pub struct App {
     pub sessions: Vec<SessionEntry>,
     pub picker: Option<Picker>,
     pub replaying: bool,
+    // navigation : sessions (sidebar) & processus (panneau droit)
+    pub want_resume_picker: bool,
+    pub pending_delete: Option<String>,
+    pub sessions_hit: Vec<(u16, usize)>,
+    pub proc_hit: Vec<(u16, usize)>,
 }
 
 impl App {
@@ -314,6 +319,10 @@ impl App {
             sessions: Vec::new(),
             picker: None,
             replaying: false,
+            want_resume_picker: false,
+            pending_delete: None,
+            sessions_hit: Vec::new(),
+            proc_hit: Vec::new(),
         };
         if demo {
             app.seed_transcript();
@@ -653,6 +662,7 @@ impl App {
             .collect();
         let local = [
             ("/resume", "Reprendre une session goose précédente"),
+            ("/sessions", "Naviguer entre les sessions (liste)"),
             ("/model", "Changer de modèle"),
             ("/provider", "Changer de provider"),
             ("/clear", "Effacer la conversation"),
@@ -703,17 +713,9 @@ impl App {
                 self.copy_last_reply();
                 return false;
             }
-            "/resume" => {
+            "/resume" | "/sessions" => {
                 if self.real {
-                    if let Some(tx) = &self.acp_tx {
-                        let _ = tx.send(AcpCmd::ListSessions);
-                    }
-                    self.activity.push(Activity {
-                        tick: self.tick,
-                        glyph: "⌛",
-                        accent: Accent::Aqua,
-                        text: "chargement des sessions goose…".into(),
-                    });
+                    self.request_sessions(true);
                 }
                 return false;
             }
@@ -756,7 +758,7 @@ impl App {
             "/help" => {
                 self.msgs.push(Msg {
                     role: Role::System,
-                    text: "Entrée envoyer · Maj+Entrée / Ctrl+J nouvelle ligne · Tab compléter une commande / · Flèches ↑↓ historique · Maj+Tab mode · PgUp/PgDn ou molette défiler · glisser souris pour sélectionner et copier · clic sur une boîte d'outil (ou Ctrl+O) = détail complet de la sortie, ↑↓ pour naviguer · Ctrl+Y copier la dernière réponse · Ctrl+C annuler / quitter".into(),
+                    text: "Entrée envoyer · Maj+Entrée/Ctrl+J nouvelle ligne · Tab compléter / · ↑↓ historique · Maj+Tab mode · Alt+←→ changer de session (ou clic dans SESSIONS) · PgUp/PgDn ou molette défiler · glisser souris = sélectionner/copier · clic boîte d'outil ou Ctrl+O = détail complet (↑↓ défiler, x tuer l'outil, s arrêter le tour) · panneau PROCESSUS = shells/sous-agents en cours (clic = détail) · Ctrl+X stop · Ctrl+Y copier la réponse · Ctrl+C annuler / quitter".into(),
                     tool: None,
                     streaming: false,
                 });
@@ -837,6 +839,262 @@ impl App {
         });
     }
 
+    pub fn request_sessions(&mut self, open_picker: bool) {
+        self.want_resume_picker = open_picker;
+        if !self.real {
+            return;
+        }
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::ListSessions);
+        }
+        if open_picker {
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "⌛",
+                accent: Accent::Aqua,
+                text: "chargement des sessions goose…".into(),
+            });
+        }
+    }
+
+    /// Liste affichée dans la sidebar : sessions récentes, session courante en tête.
+    pub fn sidebar_sessions(&self, max: usize) -> Vec<(bool, String, String)> {
+        let mut out: Vec<(bool, String, String)> = Vec::new();
+        let cur_in_list = self.sessions.iter().any(|s| s.id == self.session);
+        if !cur_in_list && self.session != "…" {
+            let t = if self.session_title.is_empty() {
+                format!("session #{}", self.session)
+            } else {
+                self.session_title.clone()
+            };
+            out.push((true, t, self.session.clone()));
+        }
+        for s in &self.sessions {
+            if out.len() >= max {
+                break;
+            }
+            let is_cur = s.id == self.session;
+            let title = if s.title.is_empty() { s.id.clone() } else { s.title.clone() };
+            out.push((is_cur, title, s.id.clone()));
+        }
+        out
+    }
+
+    /// Outils en cours d'exécution (shells, sous-agents…) ou en attente de permission.
+    pub fn running_tools(&self) -> Vec<(usize, &ToolInfo)> {
+        self.msgs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let t = m.tool.as_ref()?;
+                let pending = self.tool_pending_permission(&t.id);
+                if t.status == ToolStatus::Running || pending {
+                    Some((i, t))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Charge une session (reprise) par id.
+    pub fn load_session_by_id(&mut self, id: &str, title: Option<String>) {
+        if self.is_busy() || !self.pending_permissions.is_empty() {
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "✋",
+                accent: Accent::Yellow,
+                text: "tour en cours — Ctrl+C pour annuler avant de changer de session".into(),
+            });
+            return;
+        }
+        let cwd = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| self.cwd.clone());
+        let title = title.or_else(|| {
+            self.sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.title.clone())
+        });
+        self.msgs.clear();
+        self.tool_view = None;
+        self.pending_permissions.clear();
+        self.stream_idx = None;
+        self.tool_idx = None;
+        self.tool_index.clear();
+        self.queue.clear();
+        self.prompt_in_flight = false;
+        self.replaying = true;
+        self.session = id.to_string();
+        self.session_title = title.unwrap_or_default();
+        self.follow = true;
+        self.scroll_back = 0;
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::LoadSession {
+                session_id: id.to_string(),
+                cwd,
+            });
+        }
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "⟲",
+            accent: Accent::Aqua,
+            text: format!("reprise de #{}…", id),
+        });
+    }
+
+    /// Alt+←/→ : session précédente / suivante dans la liste.
+    pub fn cycle_session(&mut self, delta: i32) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let cur = self
+            .sessions
+            .iter()
+            .position(|s| s.id == self.session)
+            .unwrap_or(0);
+        let n = self.sessions.len() as i32;
+        let next = ((cur as i32 + delta) % n + n) % n;
+        let id = self.sessions[next as usize].id.clone();
+        if id != self.session {
+            self.load_session_by_id(&id, None);
+        }
+    }
+
+    pub fn switch_session_index(&mut self, idx: usize) {
+        // l'index est celui de la liste sidebar (peut inclure la session courante en tête)
+        let list = self.sidebar_sessions(8);
+        if let Some((_, _, id)) = list.get(idx).cloned() {
+            if id != self.session {
+                let title = list.get(idx).map(|(_, t, _)| t.clone());
+                self.load_session_by_id(&id, title);
+            }
+        }
+    }
+
+    /// Supprime la session sélectionnée dans le picker /resume (touche d).
+    pub fn delete_picked_session(&mut self) {
+        let Some(p) = &self.picker else { return };
+        if p.kind != PickerKind::Resume {
+            return;
+        }
+        let items = self.picker_items_for(PickerKind::Resume);
+        let Some((id, title, _)) = items.get(p.sel % items.len().max(1)).cloned() else {
+            return;
+        };
+        if id == self.session {
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "✗",
+                accent: Accent::Red,
+                text: "impossible de supprimer la session en cours".into(),
+            });
+            return;
+        }
+        self.pending_delete = Some(id.clone());
+        if let Some(tx) = &self.acp_tx {
+            let _ = tx.send(AcpCmd::DeleteSession(id.clone()));
+        }
+        self.activity.push(Activity {
+            tick: self.tick,
+            glyph: "🗑",
+            accent: Accent::Red,
+            text: format!("suppression de #{} ({})…", id, truncate(&title, 24)),
+        });
+        // reste dans le picker, retire l'élément localement
+        self.sessions.retain(|s| s.id != id);
+        if let Some(p) = self.picker.as_mut() {
+            let n = self.sessions.len();
+            if n == 0 {
+                self.picker = None;
+            } else {
+                p.sel = p.sel.min(n - 1);
+            }
+        }
+    }
+
+    /// Tue / arrête l'outil affiché (overlay ou panneau processus).
+    pub fn kill_tool(&mut self, msg_idx: usize) {
+        let Some(m) = self.msgs.get(msg_idx) else { return };
+        let Some(t) = m.tool.as_ref() else { return };
+        let id = t.id.clone();
+        let args = t.args.clone();
+        let ext = t.ext.clone();
+        let name = t.name.clone();
+        let running = t.status == ToolStatus::Running;
+        if self.tool_pending_permission(&id) {
+            self.deny_permission_for(&id);
+            return;
+        }
+        if !running {
+            return;
+        }
+        if ext == "developer" && name == "shell" {
+            let n = acp::kill_shell_processes(&args);
+            let txt = if n > 0 {
+                format!("⏹ shell tué ({} proc.) : {}", n, truncate(&args, 36))
+            } else {
+                format!("⏹ impossible de trouver le processus : {}", truncate(&args, 36))
+            };
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "⏹",
+                accent: Accent::Red,
+                text: txt,
+            });
+        } else {
+            // sous-agent / autre outil : annule le tour actif
+            self.cancel_prompt();
+            self.activity.push(Activity {
+                tick: self.tick,
+                glyph: "⏹",
+                accent: Accent::Red,
+                text: format!("arrêt demandé : {}", truncate(&args, 42)),
+            });
+        }
+    }
+
+    /// Refuse la demande de permission liée à cet outil (sans toucher aux autres).
+    pub fn deny_permission_for(&mut self, tool_id: &str) {
+        if let Some(pos) = self
+            .pending_permissions
+            .iter()
+            .position(|p| p.tool_call_id == tool_id)
+        {
+            if pos == 0 {
+                self.answer_permission('n');
+            } else {
+                // met la demande ciblée en tête puis refuse
+                let p = self.pending_permissions.remove(pos).unwrap();
+                self.pending_permissions.push_front(p);
+                self.answer_permission('n');
+            }
+        }
+    }
+
+    pub fn viewed_tool_msg_idx(&self) -> Option<usize> {
+        self.tool_view.as_ref().map(|tv| tv.msg_idx)
+    }
+
+    /// Ctrl+X : refuse les permissions en attente, sinon annule le tour en cours.
+    pub fn stop_everything(&mut self) {
+        if !self.pending_permissions.is_empty() {
+            self.deny_all_permissions();
+        } else if !self.demo && self.is_busy() {
+            self.cancel_prompt();
+        }
+    }
+
+    pub fn kill_viewed_tool(&mut self) {
+        if let Some(idx) = self.viewed_tool_msg_idx() {
+            self.kill_tool(idx);
+        }
+    }
+
     pub fn picker_items(&self) -> Vec<(String, String, String)> {
         // (clé, libellé, détail)
         let Some(p) = &self.picker else { return Vec::new() };
@@ -871,35 +1129,7 @@ impl App {
         };
         match p.kind {
             PickerKind::Resume => {
-                let cwd = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == key)
-                    .map(|s| s.cwd.clone())
-                    .unwrap_or_else(|| self.cwd.clone());
-                // reset transcript, la reprise va rejouer l'historique
-                self.msgs.clear();
-                self.tool_view = None;
-                self.pending_permissions.clear();
-                self.stream_idx = None;
-                self.tool_idx = None;
-                self.tool_index.clear();
-                self.queue.clear();
-                self.prompt_in_flight = false;
-                self.replaying = true;
-                self.session = key.clone();
-                self.session_title = label.clone();
-                self.follow = true;
-                self.scroll_back = 0;
-                if let Some(tx) = &self.acp_tx {
-                    let _ = tx.send(AcpCmd::LoadSession { session_id: key, cwd });
-                }
-                self.activity.push(Activity {
-                    tick: self.tick,
-                    glyph: "⟲",
-                    accent: Accent::Aqua,
-                    text: format!("reprise de #{}…", self.session),
-                });
+                self.load_session_by_id(&key, Some(label));
             }
             PickerKind::Model => {
                 if let Some(tx) = &self.acp_tx {
@@ -1205,6 +1435,7 @@ impl App {
                     accent: Accent::Aqua,
                     text: txt,
                 });
+                self.request_sessions(false);
             }
             AcpEvent::Title(t) => {
                 self.session_title = t;
@@ -1341,6 +1572,7 @@ impl App {
                     accent: Accent::Purple,
                     text: txt,
                 });
+                self.request_sessions(false);
                 if let Some(next) = self.queue.pop_front() {
                     self.activity.push(Activity {
                         tick: self.tick,
@@ -1403,16 +1635,36 @@ impl App {
             AcpEvent::Config(cfg) => self.apply_config(cfg),
             AcpEvent::Sessions(list) => {
                 self.sessions = list;
-                if self.sessions.is_empty() {
+                if self.want_resume_picker {
+                    self.want_resume_picker = false;
+                    if self.sessions.is_empty() {
+                        self.activity.push(Activity {
+                            tick: self.tick,
+                            glyph: "✗",
+                            accent: Accent::Red,
+                            text: "aucune session à reprendre".into(),
+                        });
+                    } else {
+                        let cur = self
+                            .sessions
+                            .iter()
+                            .position(|s| s.id == self.session)
+                            .unwrap_or(0);
+                        self.picker = Some(Picker { kind: PickerKind::Resume, sel: cur });
+                    }
+                }
+            }
+            AcpEvent::SessionDeleted(_) => {
+                if let Some(id) = self.pending_delete.take() {
+                    self.sessions.retain(|s| s.id != id);
                     self.activity.push(Activity {
                         tick: self.tick,
-                        glyph: "✗",
+                        glyph: "🗑",
                         accent: Accent::Red,
-                        text: "aucune session à reprendre".into(),
+                        text: format!("session #{} supprimée", id),
                     });
-                } else {
-                    self.picker = Some(Picker { kind: PickerKind::Resume, sel: 0 });
                 }
+                self.request_sessions(false);
             }
             AcpEvent::ReplayDone => {
                 self.replaying = false;
@@ -1432,6 +1684,7 @@ impl App {
                     accent: Accent::Aqua,
                     text: format!("session #{} reprise", self.session),
                 });
+                self.request_sessions(false);
             }
             AcpEvent::Error(e) => {
                 self.prompt_in_flight = false;

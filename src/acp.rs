@@ -83,6 +83,7 @@ pub enum AcpEvent {
     UserText(String),
     Config(ConfigState),
     Sessions(Vec<SessionEntry>),
+    SessionDeleted(String),
     ReplayDone,
 }
 
@@ -94,6 +95,7 @@ pub enum AcpCmd {
     LoadSession { session_id: String, cwd: String },
     SetMode(String),
     SetConfig { config_id: String, value: String },
+    DeleteSession(String),
 }
 
 /// Lit provider + modèle depuis ~/.config/goose/config.yaml (fallback).
@@ -509,6 +511,9 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
                             "session/list" => {
                                 let _ = ev_tx.send(AcpEvent::Sessions(parse_sessions(result)));
                             }
+                            "session/delete" => {
+                                let _ = ev_tx.send(AcpEvent::SessionDeleted(String::new()));
+                            }
                             "session/set_config_option" => {
                                 let _ = ev_tx.send(AcpEvent::Config(parse_config(result)));
                             }
@@ -627,6 +632,17 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
                     );
                     next_id += 1;
                 }
+                AcpCmd::DeleteSession(sid_del) => {
+                    pending.lock().unwrap().insert(next_id, "session/delete".into());
+                    write_json(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0", "id": next_id, "method": "session/delete",
+                            "params": {"sessionId": sid_del}
+                        }),
+                    );
+                    next_id += 1;
+                }
                 AcpCmd::SetConfig { config_id, value } => {
                     let sid = session_id.lock().unwrap().clone();
                     let Some(sid) = sid else { continue };
@@ -667,4 +683,148 @@ pub fn start(cwd: &str) -> (Sender<AcpCmd>, Receiver<AcpEvent>) {
     });
 
     (cmd_tx, ev_rx)
+}
+
+
+// ---------------------------------------------------------------------------
+// Processus enfants (shells) : tuer le shell d'un outil en cours
+// ---------------------------------------------------------------------------
+
+struct ProcInfo {
+    pid: u32,
+    ppid: u32,
+    cmd: String,
+}
+
+fn scan_procs() -> Vec<ProcInfo> {
+    use std::fs;
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/proc") else { return out };
+    for e in rd.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        // format : pid (comm) state ppid ...
+        let Some(rparen) = stat.rfind(')') else { continue };
+        let rest = &stat[rparen + 1..];
+        let mut it = rest.split_whitespace();
+        let _state = it.next();
+        let Some(ppid) = it.next().and_then(|x| x.parse::<u32>().ok()) else { continue };
+        let cmd = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|b| {
+                b.split(|c| *c == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        out.push(ProcInfo { pid, ppid, cmd });
+    }
+    out
+}
+
+/// Tue le processus shell d'un outil en cours : cherche les descendants du
+/// `goose acp` lancé par geezer et envoie SIGTERM (puis SIGKILL) à celui/ceux
+/// dont la ligne de commande correspond à `command`.
+/// Renvoie le nombre de processus tués.
+pub fn kill_shell_processes(command: &str) -> usize {
+    let procs = scan_procs();
+    let me = std::process::id();
+
+    // trouve le(s) goose acp enfants de geezer
+    let geese: Vec<u32> = procs
+        .iter()
+        .filter(|p| p.ppid == me && (p.cmd.contains("goose") || p.cmd.contains("acp")))
+        .map(|p| p.pid)
+        .collect();
+    if geese.is_empty() {
+        return 0;
+    }
+
+    // descendants de goose acp (BFS)
+    let mut desc: Vec<&ProcInfo> = Vec::new();
+    let mut frontier: Vec<u32> = geese.clone();
+    while let Some(pid) = frontier.pop() {
+        for p in procs.iter().filter(|p| p.ppid == pid) {
+            if p.pid != pid && p.pid != me && !geese.contains(&p.pid) {
+                desc.push(p);
+                frontier.push(p.pid);
+            }
+        }
+    }
+    if desc.is_empty() {
+        return 0;
+    }
+
+    // mots-clés distinctifs de la commande (>= 3 caractères alphanumériques)
+    let words: Vec<String> = command
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '.')
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_string())
+        .collect();
+
+    let mcp_like = |cmd: &str| {
+        let c = cmd.to_lowercase();
+        c.contains("npx") || c.contains("uvx") || c.contains("mcp") || c.contains("node ")
+            || c.contains("python -m") || cmd.trim().is_empty()
+    };
+
+    let mut targets: Vec<u32> = desc
+        .iter()
+        .filter(|p| !mcp_like(&p.cmd) && words.iter().any(|w| p.cmd.contains(w.as_str())))
+        .map(|p| p.pid)
+        .collect();
+    if targets.is_empty() {
+        // fallback : enfants directs de goose acp non-MCP
+        targets = procs
+            .iter()
+            .filter(|p| geese.contains(&p.ppid) && !mcp_like(&p.cmd))
+            .map(|p| p.pid)
+            .collect();
+    }
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let mut killed = 0usize;
+    for pid in &targets {
+        // SIGTERM à toute la descendance du processus ciblé
+        let mut to_kill: Vec<u32> = vec![*pid];
+        let mut i = 0;
+        while i < to_kill.len() {
+            let cur = to_kill[i];
+            for p in procs.iter().filter(|p| p.ppid == cur) {
+                if !to_kill.contains(&p.pid) {
+                    to_kill.push(p.pid);
+                }
+            }
+            i += 1;
+        }
+        for p in &to_kill {
+            let _ = std::process::Command::new("kill")
+                .arg("-TERM")
+                .arg(p.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            killed += 1;
+        }
+        // SIGKILL si toujours vivant après un court délai
+        let pids: Vec<String> = to_kill.iter().map(|p| p.to_string()).collect();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            for p in pids {
+                let alive = std::path::Path::new(&format!("/proc/{p}")).exists();
+                if alive {
+                    let _ = std::process::Command::new("kill")
+                        .arg("-KILL")
+                        .arg(&p)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        });
+    }
+    killed
 }

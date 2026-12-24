@@ -17,13 +17,14 @@ use std::io;
 use std::time::Duration;
 
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::execute;
+use crossterm::style::Print;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend, TestBackend};
 
@@ -144,8 +145,10 @@ fn run_live(style: DotStyle, demo: bool) -> io::Result<()> {
     execute!(
         stdout,
         EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        // souris : clic + drag + molette, sans le mode « motion » (1003) qui génère
+        // des événements à chaque mouvement du pointeur
+        Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
     )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -155,7 +158,7 @@ fn run_live(style: DotStyle, demo: bool) -> io::Result<()> {
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
-        DisableMouseCapture,
+        Print("\x1b[?1006l\x1b[?1002l\x1b[?1000l"),
         DisableBracketedPaste,
         LeaveAlternateScreen
     )?;
@@ -168,223 +171,263 @@ fn event_loop<B: Backend<Error = io::Error>>(
     app: &mut App,
     rx: Option<&std::sync::mpsc::Receiver<acp::AcpEvent>>,
 ) -> io::Result<()> {
+    const FRAME: Duration = Duration::from_millis(33); // ~30 fps, horloge fixe
     let mut quit = false;
+    let mut dirty = true;
+    let mut last_tick = std::time::Instant::now() - FRAME;
     while !quit {
         // événements du backend ACP
         if let Some(rx) = rx {
             while let Ok(ev) = rx.try_recv() {
                 app.handle_acp(ev);
+                dirty = true;
             }
         }
 
-        terminal.draw(|f| ui::draw(f, app))?;
-        app.advance();
+        // Horloge fixe : advance() seulement quand 33 ms se sont écoulées.
+        // Indépendant des événements clavier/souris → bouger la souris ou moletter
+        // n'accélère plus les animations (helix, spinner, débit…).
+        if last_tick.elapsed() >= FRAME {
+            app.advance();
+            last_tick = std::time::Instant::now();
+            dirty = true;
+        }
+        if dirty {
+            terminal.draw(|f| ui::draw(f, app))?;
+            dirty = false;
+        }
 
-        if event::poll(Duration::from_millis(33))? {
-            match event::read()? {
-                Event::Paste(text) => {
-                    // collage : garde les retours à la ligne (Maj+Entrée / Ctrl+J pour en taper)
-                    let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-                    app.input_insert(&clean);
+        // attend un événement, mais se réveille au plus tard à la prochaine frame
+        let wait = FRAME
+            .saturating_sub(last_tick.elapsed())
+            .min(Duration::from_millis(10))
+            .max(Duration::from_millis(1));
+        if event::poll(wait)? {
+            // draine tous les événements en attente
+            loop {
+                match event::read()? {
+                    Event::Paste(text) => {
+                        // collage : garde les retours à la ligne (Maj+Entrée / Ctrl+J pour en taper)
+                        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+                        app.input_insert(&clean);
+                    }
+                    Event::Mouse(m) => handle_mouse(app, m),
+                    Event::Key(key) => {
+                        if key.kind == KeyEventKind::Press && handle_key(app, key) {
+                            quit = true;
+                        }
+                    }
+                    _ => {}
                 }
-                Event::Mouse(m) => handle_mouse(app, m),
-                Event::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    // réponse à une demande de permission
-                    if app.pending_permission().is_some() {
-                        match key.code {
-                            KeyCode::Char(c @ ('y' | 'a' | 'n')) => {
-                                app.answer_permission(c);
-                                continue;
-                            }
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                app.answer_permission('n');
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    // détail d'un outil ouvert ? (modal scrollable)
-                    if app.tool_view.is_some() {
-                        match key.code {
-                            KeyCode::Up | KeyCode::Char('k') => app.scroll_tool_view(-1),
-                            KeyCode::Down | KeyCode::Char('j') => app.scroll_tool_view(1),
-                            KeyCode::PageUp | KeyCode::Char('b') => app.scroll_tool_view(-10),
-                            KeyCode::PageDown | KeyCode::Char(' ') => app.scroll_tool_view(10),
-                            KeyCode::Home | KeyCode::Char('g') => {
-                                if let Some(tv) = app.tool_view.as_mut() { tv.scroll = 0; }
-                            }
-                            KeyCode::End | KeyCode::Char('G') => app.scroll_tool_view(100000),
-                            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.close_tool_view(),
-                            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                app.close_tool_view()
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-
-                    // picker (sessions / modèles / providers) ouvert ?
-                    if app.picker.is_some() {
-                        let n = app.picker_items().len();
-                        match key.code {
-                            KeyCode::Up => {
-                                if let Some(p) = app.picker.as_mut() {
-                                    p.sel = (p.sel + n.saturating_sub(1)) % n.max(1);
-                                }
-                            }
-                            KeyCode::Down => {
-                                if let Some(p) = app.picker.as_mut() {
-                                    p.sel = (p.sel + 1) % n.max(1);
-                                }
-                            }
-                            KeyCode::PageUp => {
-                                if let Some(p) = app.picker.as_mut() {
-                                    p.sel = p.sel.saturating_sub(8);
-                                }
-                            }
-                            KeyCode::PageDown => {
-                                if let Some(p) = app.picker.as_mut() {
-                                    p.sel = (p.sel + 8).min(n.saturating_sub(1));
-                                }
-                            }
-                            KeyCode::Enter => app.picker_apply(),
-                            KeyCode::Esc | KeyCode::Char('q') => app.picker = None,
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                    let alt = key.modifiers.contains(KeyModifiers::ALT);
-                    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-                    let slash_open = app.input.starts_with('/');
-
-                    match key.code {
-                        KeyCode::Char('c') if ctrl => {
-                            if !app.demo && app.is_busy() {
-                                app.cancel_prompt();
-                            } else {
-                                quit = true;
-                            }
-                        }
-                        KeyCode::Char('y') if ctrl => {
-                            app.copy_last_reply();
-                        }
-                        KeyCode::Char('o') if ctrl => {
-                            app.open_last_tool();
-                        }
-                        KeyCode::Char('a') if ctrl => app.input_home(),
-                        KeyCode::Char('e') if ctrl => app.input_end(),
-                        KeyCode::Char('u') if ctrl => app.input_kill_to_start(),
-                        KeyCode::Char('k') if ctrl => app.input_kill_to_end(),
-                        KeyCode::Char('w') if ctrl => app.input_kill_word(),
-                        KeyCode::Char('j') if ctrl => app.input_insert("\n"),
-                        KeyCode::Char('d') if ctrl => {
-                            if app.input.is_empty() {
-                                quit = true;
-                            } else {
-                                app.input_delete();
-                            }
-                        }
-                        // Tab : complète la commande slash sélectionnée
-                        KeyCode::Tab if slash_open => {
-                            let m = app.slash_matches();
-                            if let Some((cmd, _)) = m.get(app.slash_sel % m.len().max(1)) {
-                                let cmd = cmd.clone();
-                                app.input_set(cmd);
-                            }
-                        }
-                        KeyCode::BackTab if slash_open => {
-                            let m = app.slash_matches();
-                            if !m.is_empty() {
-                                app.slash_sel = (app.slash_sel + m.len() - 1) % m.len();
-                            }
-                        }
-                        KeyCode::BackTab => app.cycle_mode(),
-                        KeyCode::Esc => {
-                            if app.pending_permission().is_some() {
-                                app.answer_permission('n');
-                            } else if app.sel.is_some() {
-                                app.sel = None;
-                            } else if !app.input.is_empty() {
-                                app.input_clear();
-                            } else if !app.demo && app.is_busy() {
-                                app.cancel_prompt();
-                            } else {
-                                quit = true;
-                            }
-                        }
-                        KeyCode::Enter => {
-                            if shift || alt {
-                                app.input_insert("\n");
-                            } else {
-                                let text = app.input.clone();
-                                if !text.trim().is_empty() {
-                                    app.input_clear();
-                                    quit = app.handle_submit(text);
-                                }
-                            }
-                        }
-                        KeyCode::Up => {
-                            if slash_open {
-                                let m = app.slash_matches();
-                                if !m.is_empty() {
-                                    app.slash_sel = (app.slash_sel + m.len() - 1) % m.len();
-                                }
-                            } else {
-                                app.history_prev();
-                            }
-                        }
-                        KeyCode::Down => {
-                            if slash_open {
-                                let m = app.slash_matches();
-                                if !m.is_empty() {
-                                    app.slash_sel = (app.slash_sel + 1) % m.len();
-                                }
-                            } else {
-                                app.history_next();
-                            }
-                        }
-                        KeyCode::Left => {
-                            if ctrl || alt {
-                                // mot précédent
-                                app.cursor = prev_word_boundary(&app.input, app.cursor);
-                            } else {
-                                app.input_left();
-                            }
-                        }
-                        KeyCode::Right => app.input_right(),
-                        KeyCode::Home => app.input_home(),
-                        KeyCode::End => app.input_end(),
-                        KeyCode::Backspace => {
-                            if alt || ctrl {
-                                app.input_kill_word();
-                            } else {
-                                app.input_backspace();
-                            }
-                        }
-                        KeyCode::Delete => app.input_delete(),
-                        KeyCode::PageUp => {
-                            app.follow = false;
-                            app.scroll_back = app.scroll_back.saturating_add(6);
-                        }
-                        KeyCode::PageDown => {
-                            app.scroll_back = app.scroll_back.saturating_sub(6);
-                            if app.scroll_back == 0 {
-                                app.follow = true;
-                            }
-                        }
-                        KeyCode::Char(ch) => app.input_insert(&ch.to_string()),
-                        _ => {}
-                    }
+                if !event::poll(Duration::from_millis(0))? {
+                    break;
                 }
-                _ => {}
             }
+            dirty = true;
         }
     }
     Ok(())
+}
+
+/// Traite une touche ; renvoie true si geezer doit quitter.
+fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    // réponse à une demande de permission
+    if app.pending_permission().is_some() {
+        match key.code {
+            KeyCode::Char(c @ ('y' | 'a' | 'n')) => {
+                app.answer_permission(c);
+                return false;
+            }
+            KeyCode::Char('c') if ctrl => {
+                app.answer_permission('n');
+                return false;
+            }
+            _ => {}
+        }
+    }
+
+    // détail d'un outil ouvert ? (modal scrollable + tuer/arrêter)
+    if app.tool_view.is_some() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.scroll_tool_view(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.scroll_tool_view(1),
+            KeyCode::PageUp | KeyCode::Char('b') => app.scroll_tool_view(-10),
+            KeyCode::PageDown | KeyCode::Char(' ') => app.scroll_tool_view(10),
+            KeyCode::Home | KeyCode::Char('g') => {
+                if let Some(tv) = app.tool_view.as_mut() {
+                    tv.scroll = 0;
+                }
+            }
+            KeyCode::End | KeyCode::Char('G') => app.scroll_tool_view(100000),
+            KeyCode::Char('x') | KeyCode::Char('K') => app.kill_viewed_tool(),
+            KeyCode::Char('s') | KeyCode::Char('S') => app.stop_everything(),
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.close_tool_view(),
+            KeyCode::Char('o') if ctrl => app.close_tool_view(),
+            _ => {}
+        }
+        return false;
+    }
+
+    // picker (sessions / modèles / providers) ouvert ?
+    if app.picker.is_some() {
+        let n = app.picker_items().len();
+        match key.code {
+            KeyCode::Up => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.sel = (p.sel + n.saturating_sub(1)) % n.max(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.sel = (p.sel + 1) % n.max(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.sel = p.sel.saturating_sub(8);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.sel = (p.sel + 8).min(n.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => app.picker_apply(),
+            KeyCode::Char('d') | KeyCode::Delete => app.delete_picked_session(),
+            KeyCode::Esc | KeyCode::Char('q') => app.picker = None,
+            _ => {}
+        }
+        return false;
+    }
+
+    let slash_open = app.input.starts_with('/');
+    match key.code {
+        KeyCode::Char('c') if ctrl => {
+            if !app.demo && app.is_busy() {
+                app.cancel_prompt();
+            } else {
+                return true;
+            }
+        }
+        KeyCode::Char('x') if ctrl => app.stop_everything(),
+        KeyCode::Char('y') if ctrl => app.copy_last_reply(),
+        KeyCode::Char('o') if ctrl => app.open_last_tool(),
+        KeyCode::Char('a') if ctrl => app.input_home(),
+        KeyCode::Char('e') if ctrl => app.input_end(),
+        KeyCode::Char('u') if ctrl => app.input_kill_to_start(),
+        KeyCode::Char('k') if ctrl => app.input_kill_to_end(),
+        KeyCode::Char('w') if ctrl => app.input_kill_word(),
+        KeyCode::Char('j') if ctrl => app.input_insert("\n"),
+        KeyCode::Char('d') if ctrl => {
+            if app.input.is_empty() {
+                return true;
+            } else {
+                app.input_delete();
+            }
+        }
+        // Tab : complète la commande slash sélectionnée
+        KeyCode::Tab if slash_open => {
+            let m = app.slash_matches();
+            if let Some((cmd, _)) = m.get(app.slash_sel % m.len().max(1)) {
+                let cmd = cmd.clone();
+                app.input_set(cmd);
+            }
+        }
+        KeyCode::BackTab if slash_open => {
+            let m = app.slash_matches();
+            if !m.is_empty() {
+                app.slash_sel = (app.slash_sel + m.len() - 1) % m.len();
+            }
+        }
+        KeyCode::BackTab => app.cycle_mode(),
+        KeyCode::Esc => {
+            if app.pending_permission().is_some() {
+                app.answer_permission('n');
+            } else if app.sel.is_some() {
+                app.sel = None;
+            } else if !app.input.is_empty() {
+                app.input_clear();
+            } else if !app.demo && app.is_busy() {
+                app.cancel_prompt();
+            } else {
+                return true;
+            }
+        }
+        KeyCode::Enter => {
+            if shift || alt {
+                app.input_insert("\n");
+            } else {
+                let text = app.input.clone();
+                if !text.trim().is_empty() {
+                    app.input_clear();
+                    return app.handle_submit(text);
+                }
+            }
+        }
+        KeyCode::Up => {
+            if slash_open {
+                let m = app.slash_matches();
+                if !m.is_empty() {
+                    app.slash_sel = (app.slash_sel + m.len() - 1) % m.len();
+                }
+            } else {
+                app.history_prev();
+            }
+        }
+        KeyCode::Down => {
+            if slash_open {
+                let m = app.slash_matches();
+                if !m.is_empty() {
+                    app.slash_sel = (app.slash_sel + 1) % m.len();
+                }
+            } else {
+                app.history_next();
+            }
+        }
+        KeyCode::Left => {
+            if alt && app.input.is_empty() {
+                app.cycle_session(-1);
+            } else if ctrl || alt {
+                app.cursor = prev_word_boundary(&app.input, app.cursor);
+            } else {
+                app.input_left();
+            }
+        }
+        KeyCode::Right => {
+            if alt && app.input.is_empty() {
+                app.cycle_session(1);
+            } else {
+                app.input_right();
+            }
+        }
+        KeyCode::Home => app.input_home(),
+        KeyCode::End => app.input_end(),
+        KeyCode::Backspace => {
+            if alt || ctrl {
+                app.input_kill_word();
+            } else {
+                app.input_backspace();
+            }
+        }
+        KeyCode::Delete => app.input_delete(),
+        KeyCode::PageUp => {
+            app.follow = false;
+            app.scroll_back = app.scroll_back.saturating_add(6);
+        }
+        KeyCode::PageDown => {
+            app.scroll_back = app.scroll_back.saturating_sub(6);
+            if app.scroll_back == 0 {
+                app.follow = true;
+            }
+        }
+        KeyCode::Char(ch) => app.input_insert(&ch.to_string()),
+        _ => {}
+    }
+    false
 }
 
 fn prev_word_boundary(s: &str, at: usize) -> usize {
@@ -413,6 +456,9 @@ fn handle_mouse(app: &mut App, m: crossterm::event::MouseEvent) {
         }
         return;
     }
+    if matches!(m.kind, MouseEventKind::Moved) {
+        return;
+    }
     match m.kind {
         MouseEventKind::ScrollUp => {
             app.follow = false;
@@ -425,6 +471,16 @@ fn handle_mouse(app: &mut App, m: crossterm::event::MouseEvent) {
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            // clic sur une session dans la sidebar → changer de session
+            if let Some(&(_, idx)) = app.sessions_hit.iter().find(|(y, _)| *y == m.row) {
+                app.switch_session_index(idx);
+                return;
+            }
+            // clic sur un processus en cours → ouvrir le détail (avec x pour tuer)
+            if let Some(&(_, mi)) = app.proc_hit.iter().find(|(y, _)| *y == m.row) {
+                app.open_tool_view(mi);
+                return;
+            }
             let p = (m.column, m.row);
             let inner = app.chat_inner;
             let inside = p.0 >= inner.x

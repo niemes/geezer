@@ -75,6 +75,16 @@ sparklines/charts en **braille** (petits points) + gauges et barres de chargemen
   dernier) → overlay plein écran avec la commande complète et **toute la sortie**,
   scrollable (`↑↓`, `PgUp/PgDn`, molette, `Home/End`), `Esc`/clic pour fermer.
   La boîte inline montre les 6 dernières lignes + `… +N lignes · clic ou Ctrl+O`.
+- **Sessions** : panneau `SESSIONS` dans la sidebar (5 récentes, cliquables) +
+  `Alt+←` / `Alt+→` (input vide) pour passer d'une session à l'autre sans quitter ;
+  la session courante est marquée `▸` et son historique est rejoué. Dans le picker `/resume`,
+  `d`/`Suppr` supprime la session sélectionnée.
+- **Processus en cours** : panneau `⚙ PROCESSUS` (colonne droite) liste les shells et
+  sous-agents en cours (spinner, chrono, type · commande). Clic sur une ligne ou `Ctrl+O`
+  pour ouvrir le détail. `x` tue le shell/outil affiché (SIGTERM puis SIGKILL sur les
+  descendants de `goose acp`, ou `session/cancel` pour un sous-agent qui tourne en interne),
+  `s` arrête le tour entier (`session/cancel`), `Ctrl+X` stoppe tout (refuse les permissions
+  en attente puis annule le tour).
 - **`Ctrl+C`** : annule le tour en cours (`session/cancel`) ; au repos, quitte. `Esc` : ferme
   picker/popup, efface l'input, annule le tour, ou quitte.
 - **Markdown** : titres, gras, `code inline`, blocs de code ``` avec cadre, listes, séparateurs.
@@ -96,12 +106,13 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 
 ```
 ┌ sidebar (30) ─┬ transcript (flex) ────────────┬ header box ────────┐
-│ session       │ messages user/assistant       │ logo GOOSE animé   │
-│ modèle        │ markdown léger + code inline  │ modèle · provider  │
-│ contexte [██] │ boîtes d'outils encadrées     │ statut + tok/s     │
-│ stats / coût  │ (✓ terminé, ⠋ en cours + barre│ sparkline          │
-│ extensions    │   de progression)             ├────────────────────┤
-│ todo          │ auto-scroll « suivi »         │ activité (log)     │
+│ session       │ messages user/assistant       │ logo GEEZER animé  │
+│ sessions (5)  │ markdown léger + code inline  │ modèle · provider  │
+│ hélice ADN    │ boîtes d'outils encadrées     │ statut + tok/s     │
+│ contexte [██] │ (✓ terminé, ⠋ en cours + barre├────────────────────┤
+│ git / mode    │   de progression)             │ processus en cours │
+│ extensions    │ auto-scroll « suivi »         ├────────────────────┤
+│               │                               │ activité (log)     │
 │               │                               ├────────────────────┤
 │               │                               │ débit tok/s        │
 ├───────────────┴───────────────────────────────┴────────────────────┤
@@ -112,12 +123,13 @@ Captures déjà générées : `out/snap.png` (tool en cours + streaming) et
 
 ## Animations
 
-- logo **GOOSE** en blocs 3 lignes avec gradient animé (échelle du thème)
-- bordure du header qui pulse (`pulse(aqua, yellow)`, période 48 ticks)
-- spinner braille sur les tools en cours + statut « réflexion… » qui pulse
+- boucle à pas fixe de 33 ms (30 fps) : la vitesse des animations ne dépend plus des
+  événements souris/clavier (souris en mode 1000/1002/1006, sans le motion tracking 1003)
+- couleurs calmes : bordures et statuts stables (vert terminé, jaune en cours/permission,
+  rouge erreur) — plus de clignotement arc-en-ciel ; seuls l'hélice, les spinners et le
+  curseur de streaming bougent
+- hélice d'ADN braille (vitesse ∝ tok/s), sparklines de débit braille
 - barre de progression + chrono du tool en cours (ratio temps / ETA)
-- curseur de streaming clignotant en fin de texte
-- sparkline de débit (historique) dans le header + panneau DÉBIT
 - horloge de session dans le journal d'activité
 
 ## Thème : 100 % ANSI, suit le thème du terminal

@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Sparkline};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{Accent, App, DotStyle, Msg, PickerKind, Role, ToolInfo, ToolStatus, truncate};
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -247,10 +247,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
     let w = width.max(36);
     let pending = app.tool_pending_permission(&t.id);
     let (border, status_txt) = if pending {
-        (
-            theme::cycle(&[th.yellow, th.orange], app.tick, 10.0),
-            "⏸ permission".to_string(),
-        )
+        (th.yellow, "⏸ permission".to_string())
     } else {
         match t.status {
             ToolStatus::Running => {
@@ -265,10 +262,7 @@ fn tool_box(t: &ToolInfo, width: usize, app: &App, th: &Theme) -> Vec<Line<'stat
                 } else {
                     format!("{} {} · en cours", spinner(app.tick), fmt_secs(elapsed))
                 };
-                (
-                    theme::cycle(&[th.yellow, th.orange], app.tick, 14.0),
-                    txt,
-                )
+                (th.yellow, txt)
             }
             ToolStatus::Done => (
                 th.green,
@@ -539,13 +533,13 @@ fn fmt_tok(n: u64) -> String {
 /// de SuperSeedr. La vitesse de rotation suit le débit de tokens.
 fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let border = th.rainbow(app.tick, 150.0);
+    let border = th.border;
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim(border))
         .title(Line::from(vec![
-            Span::styled(" ∿ ", bold(border)),
-            Span::styled("HELIX", bold(th.text)),
+            Span::styled(" ∿ ", bold(th.aqua)),
+            Span::styled("HÉLIX", bold(th.text)),
             Span::styled(" · flux E/S", dim(th.overlay0)),
         ]));
     let inner = block.inner(area);
@@ -644,7 +638,7 @@ fn draw_helix(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     let th = &app.theme;
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -659,6 +653,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let w = inner.width as usize;
     let max_y = inner.y + inner.height;
     let mut y = inner.y;
+    app.sessions_hit.clear();
 
     let put = |frame: &mut Frame, lines: Vec<Line<'static>>, y: &mut u16| {
         if *y >= max_y {
@@ -675,9 +670,14 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         *y += h;
     };
 
-    // --- SESSION ---------------------------------------------------------
+    // --- SESSION courante -------------------------------------------------
     let mut l1 = sec_spans(th, "SESSION ");
-    l1.push(Span::styled(fit("geezer", 18), bold(th.text)));
+    let cur_title = if app.session_title.is_empty() {
+        "geezer".to_string()
+    } else {
+        app.session_title.clone()
+    };
+    l1.push(Span::styled(fit(&cur_title, w.saturating_sub(10)), bold(th.text)));
     put(frame, vec![Line::from(l1)], &mut y);
     put(
         frame,
@@ -690,10 +690,33 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         ])],
         &mut y,
     );
+
+    // --- SESSIONS (navigation) --------------------------------------------
+    let sess = app.sidebar_sessions(5);
+    let mut sh = sec_spans(th, "SESSIONS ");
+    sh.push(Span::styled("Alt+←→", dim(th.overlay0)));
+    put(frame, vec![Line::from(sh)], &mut y);
+    for (i, (is_cur, title, _id)) in sess.iter().enumerate() {
+        if y >= max_y {
+            break;
+        }
+        let style = if *is_cur {
+            Style::default().fg(th.on_accent).bg(th.aqua).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.subtext0)
+        };
+        let marker = if *is_cur { " ▸ " } else { "   " };
+        let line = Line::from(vec![
+            Span::styled(marker.to_string(), style),
+            Span::styled(fit(title, w.saturating_sub(4)), style),
+        ]);
+        put(frame, vec![line], &mut y);
+        app.sessions_hit.push((y - 1, i));
+    }
     put(frame, vec![Line::from("")], &mut y);
 
     // --- HELIX (hélice d'ADN animée) --------------------------------------
-    let hh = 8u16.min(max_y.saturating_sub(y));
+    let hh = 7u16.min(max_y.saturating_sub(y));
     if hh >= 4 {
         draw_helix(
             frame,
@@ -745,7 +768,6 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         ],
         &mut y,
     );
-    put(frame, vec![Line::from("")], &mut y);
 
     // --- CONTEXTE ---------------------------------------------------------
     let ratio = app.context_used as f32 / app.context_limit.max(1) as f32;
@@ -775,7 +797,6 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         ],
         &mut y,
     );
-    put(frame, vec![Line::from("")], &mut y);
 
     // --- GIT --------------------------------------------------------------
     let g = &app.git;
@@ -834,68 +855,26 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     mode_line.push(Span::styled(" ⇥ Maj+Tab", dim(th.overlay0)));
     put(frame, vec![Line::from(mode_line)], &mut y);
 
-    // --- EXTENSIONS (compact 2 colonnes) ---------------------------------
+    // --- EXTENSIONS (compact, une ligne) ---------------------------------
     let enabled: Vec<&str> = app
         .extensions
         .iter()
         .filter(|e| e.enabled)
         .map(|e| short_ext(e.name))
         .collect();
-    let disabled: Vec<&str> = app
-        .extensions
-        .iter()
-        .filter(|e| !e.enabled)
-        .map(|e| short_ext(e.name))
-        .collect();
-    let mut ext_title = sec_spans(th, "EXTENSIONS ");
-    ext_title.push(Span::styled(
-        format!("{}/{}", enabled.len(), app.extensions.len()),
+    let mut ext = sec_spans(th, "EXT ");
+    ext.push(Span::styled(
+        format!("{}/{} ", enabled.len(), app.extensions.len()),
         dim(th.subtext1),
     ));
-    let mut ext_lines: Vec<Line<'static>> = vec![Line::from(ext_title)];
-    for pair in enabled.chunks(2) {
-        let mut spans: Vec<Span<'static>> = vec![Span::styled("  ", Style::default())];
-        for (i, name) in pair.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::styled("  ", Style::default()));
-            }
-            spans.push(Span::styled("● ", dim(th.green)));
-            spans.push(Span::styled(format!("{:<10}", fit(name, 10)), dim(th.text)));
-        }
-        ext_lines.push(Line::from(spans));
+    for i in 0..app.extensions.len() {
+        let on = i < enabled.len();
+        ext.push(Span::styled(
+            if on { "●" } else { "○" },
+            dim(if on { th.green } else { th.overlay0 }),
+        ));
     }
-    if !disabled.is_empty() {
-        let shown: Vec<&str> = disabled.iter().take(2).copied().collect();
-        let extra = disabled.len().saturating_sub(2);
-        let mut txt = format!("  ○ {}", shown.join(" · "));
-        if extra > 0 {
-            txt.push_str(&format!(" +{extra}"));
-        }
-        ext_lines.push(Line::from(Span::styled(txt, dim(th.overlay0))));
-    }
-    put(frame, ext_lines, &mut y);
-
-    put(frame, vec![Line::from("")], &mut y);
-
-    // --- TODO -------------------------------------------------------------
-    let done = app.todos.iter().filter(|t| t.done).count();
-    let mut todo_title = sec_spans(th, "TODO ");
-    todo_title.push(Span::styled(
-        format!("{}/{}", done, app.todos.len()),
-        dim(th.subtext1),
-    ));
-    let mut todo_lines: Vec<Line<'static>> = vec![Line::from(todo_title)];
-    for t in &app.todos {
-        todo_lines.push(Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(if t.done { "✓ " } else { "○ " }, dim(if t.done { th.green } else { th.overlay0 })),
-            Span::styled(
-                fit(t.text, w.saturating_sub(4)),
-                dim(if t.done { th.subtext0 } else { th.text }),
-            ),
-        ]));
-    }
-    put(frame, todo_lines, &mut y);
+    put(frame, vec![Line::from(ext)], &mut y);
 }
 
 fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -966,24 +945,78 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
+    let th = &app.theme;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim(th.border))
+        .title(Line::from(vec![
+            Span::styled(" ⚙ ", dim(th.yellow)),
+            Span::styled("PROCESSUS", bold(th.text)),
+        ]))
+        .title(Line::from(Span::styled(" x tuer ", dim(th.overlay0))).right_aligned());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.proc_hit.clear();
+
+    let runs = app.running_tools();
+    let mut hits: Vec<(u16, usize)> = Vec::new();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let inner_w = inner.width as usize;
+    if runs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  aucun shell / sous-agent en cours",
+            dim(th.overlay0),
+        )));
+    } else {
+        for (mi, t) in runs.iter().take(5) {
+            let pending = app.tool_pending_permission(&t.id);
+            let (mark, col) = if pending {
+                ("⏸", th.yellow)
+            } else {
+                (spinner(app.tick), th.yellow)
+            };
+            let elapsed = fmt_secs(app.tick.saturating_sub(t.started_tick));
+            let kind = if t.ext == "developer" && t.name == "shell" {
+                "shell".to_string()
+            } else {
+                format!("{}.{}", t.ext, t.name)
+            };
+            let label = truncate(
+                &format!("{} · {}", kind, t.args),
+                inner_w.saturating_sub(14),
+            );
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {mark} "), dim(col)),
+                Span::styled(format!("{elapsed} "), dim(th.subtext0)),
+                Span::styled(label, dim(if pending { th.yellow } else { th.text })),
+            ]));
+            hits.push((inner.y + lines.len() as u16 - 1, *mi));
+        }
+    }
+    app.proc_hit = hits;
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let busy = app.is_busy();
-    let pulse_col = th.rainbow(app.tick, 110.0);
+    let pulse_col = th.aqua;
     let chip = if busy {
         format!(" {} EN DIRECT ", spinner(app.tick))
     } else {
         " ● prêt ".to_string()
     };
+    let chip_col = if busy { th.yellow } else { th.green };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(dim(pulse_col))
+        .border_style(dim(th.border))
         .style(Style::default().bg(th.surface1))
         .title(Line::from(vec![
             Span::styled(" ◆ ", dim(pulse_col)),
             Span::styled("GEEZER", bold(th.text)),
         ]))
-        .title(Line::from(Span::styled(chip, bold(pulse_col))).right_aligned());
+        .title(Line::from(Span::styled(chip, bold(chip_col))).right_aligned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1003,7 +1036,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         let mut col = 0usize;
         for (li, letter) in glyphs.iter().enumerate() {
             for ch in letter[row].chars() {
-                let t = (col as f32 + pad as f32) / 30.0 + (app.tick as f32 / 60.0);
+                let t = (col as f32 + pad as f32) / 30.0 + li as f32 * 0.07;
                 spans.push(Span::styled(
                     ch.to_string(),
                     Style::default().fg(th.scale_at(t)).add_modifier(Modifier::BOLD),
@@ -1035,11 +1068,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     );
 
     // ligne statut
-    let status_col = if busy {
-        theme::cycle(&[th.yellow, th.orange], app.tick, 12.0)
-    } else {
-        th.subtext0
-    };
+    let status_col = if busy { th.yellow } else { th.subtext0 };
     let status_word = match app.phase() {
         "perm" => "permission",
         "tool" => "outil",
@@ -1148,7 +1177,7 @@ fn draw_throughput(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     let th = &app.theme;
     let border_col = if app.pending_permission().is_some() {
-        theme::cycle(&[th.yellow, th.orange], app.tick, 12.0)
+        th.yellow
     } else if app.input.starts_with('/') {
         th.yellow
     } else if !app.input.is_empty() {
@@ -1161,7 +1190,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) -> Option<(u16, u16)> {
     } else if app.is_busy() {
         " Entrée mettre en file · PgUp/PgDn défiler · Ctrl+C annuler "
     } else {
-        " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · glisser pour copier · Ctrl+Y copie réponse "
+        " Entrée envoyer · Maj+Entrée nouvelle ligne · Tab compléter · glisser copier · Ctrl+O outils · Ctrl+X stop "
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1329,7 +1358,7 @@ fn draw_permission_box(frame: &mut Frame, input_area: Rect, app: &App) {
     let popup = Rect { x, y, width, height };
 
     frame.render_widget(Clear, popup);
-    let border_col = theme::cycle(&[th.yellow, th.orange], app.tick, 12.0);
+    let border_col = th.yellow;
     let badge = if app.pending_permissions.len() > 1 {
         format!(" {} PERMISSIONS EN ATTENTE ", app.pending_permissions.len())
     } else {
@@ -1401,7 +1430,7 @@ fn draw_tool_overlay(frame: &mut Frame, app: &App) {
         }
     };
     let border = if pending {
-        theme::cycle(&[th.yellow, th.orange], app.tick, 10.0)
+        th.yellow
     } else {
         match t.status {
             ToolStatus::Running => th.yellow,
@@ -1420,7 +1449,11 @@ fn draw_tool_overlay(frame: &mut Frame, app: &App) {
         ]))
         .title_bottom(
             Line::from(Span::styled(
-                " ↑↓ / PgUp PgDn défiler · molette · Esc / clic ailleurs fermer ",
+                if t.status == ToolStatus::Running || pending {
+                    " ↑↓ défiler · x tuer / arrêter l'outil · s arrêter le tour · Esc fermer "
+                } else {
+                    " ↑↓ / PgUp PgDn défiler · molette · Esc / clic ailleurs fermer "
+                },
                 dim(th.overlay0),
             ))
             .right_aligned(),
@@ -1549,7 +1582,7 @@ fn draw_picker(frame: &mut Frame, input_area: Rect, app: &App) {
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let left = " ◈ geezer 0.1 — custom goose TUI · molette = scroll · glisser = sélectionner/copier";
+    let left = " ◈ geezer 0.1 · glisser = copier · Alt+←→ sessions · Ctrl+O outils · Ctrl+X stop";
     let right = format!(
         "session #{} · {} · {} ",
         fit(&app.session, 14), app.provider, app.model
@@ -1599,15 +1632,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_sidebar(frame, cols[0], app);
     draw_chat(frame, cols[1], app);
 
+    let n_proc = app.running_tools().len().min(5) as u16;
+    let proc_h = if n_proc == 0 { 3 } else { n_proc + 3 };
     let right = Layout::vertical([
         Constraint::Length(11),
-        Constraint::Length(12),
+        Constraint::Length(proc_h),
         Constraint::Min(6),
+        Constraint::Length(6),
     ])
     .split(cols[2]);
     draw_header(frame, right[0], app);
-    draw_activity(frame, right[1], app);
-    draw_throughput(frame, right[2], app);
+    draw_processes(frame, right[1], app);
+    draw_activity(frame, right[2], app);
+    draw_throughput(frame, right[3], app);
 
     // surbrillance de la sélection souris dans la conversation
     if let Some(sel) = app.sel {

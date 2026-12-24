@@ -137,10 +137,7 @@ fn inline_spans(s: &str, th: &Theme, base: Style) -> Vec<Span<'static>> {
                 text.push(chars[i]);
                 i += 1;
             }
-            spans.push(Span::styled(
-                text,
-                base.add_modifier(Modifier::BOLD).fg(th.text),
-            ));
+            spans.push(Span::styled(text, base.add_modifier(Modifier::BOLD)));
             i += 2;
             continue;
         }
@@ -907,7 +904,7 @@ fn summary_wrapper_body(t: &str) -> Option<&str> {
 
 fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
     let th = &app.theme;
-    let base = Style::default().fg(th.text);
+    let base = Style::default().fg(th.yellow);
     let mut out: Vec<(usize, Line<'static>)> = Vec::new();
     for (mi, m) in app.msgs.iter().enumerate() {
         match m.role {
@@ -916,7 +913,7 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
                     mi,
                     Line::from(vec![
                         Span::styled(" ◆ ", dim(th.aqua)),
-                        Span::styled(truncate(&m.text, width.saturating_sub(4)), dim(th.subtext0)),
+                        Span::styled(truncate(&m.text, width.saturating_sub(4)), dim(th.pale_gray)),
                     ]),
                 ));
             }
@@ -930,7 +927,7 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
                 spans.extend(inline_spans(
                     &text,
                     th,
-                    Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+                    Style::default().fg(th.white).add_modifier(Modifier::BOLD),
                 ));
                 out.push((mi, Line::from(spans)));
             }
@@ -940,6 +937,8 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
                 let raw_lines: Vec<&str> = text.split('\n').collect();
                 let last_raw = raw_lines.len().saturating_sub(1);
                 let mut in_code = false;
+                // point de rôle devant la première ligne non vide de l'agent
+                let mut marker = true;
                 for (i, raw) in raw_lines.iter().enumerate() {
                     let mut line = if raw.trim_start().starts_with("```") {
                         in_code = !in_code;
@@ -963,6 +962,10 @@ fn build_transcript(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
                     } else {
                         md_line(raw, th, base)
                     };
+                    if marker && !raw.trim().is_empty() {
+                        line.spans.insert(0, Span::styled("● ", bold(th.yellow)));
+                        marker = false;
+                    }
                     if m.streaming && i == last_raw {
                         let blink = (app.tick / 8) % 2 == 0;
                         let cursor_col = if blink { th.yellow } else { th.orange };

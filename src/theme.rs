@@ -32,6 +32,10 @@ pub struct Theme {
     pub aqua: Color,
     pub blue: Color,
     pub purple: Color,
+    /// Texte des messages utilisateur : blanc franc (bright foreground).
+    pub white: Color,
+    /// Texte des messages informatifs : blanc gris pâle (foreground).
+    pub pale_gray: Color,
     /// Échelle de couleurs (palette ANSI) pour gradients & animations.
     pub scale: [Color; 8],
 }
@@ -55,6 +59,8 @@ impl Theme {
             aqua: Color::Indexed(6),
             blue: Color::Indexed(4),
             purple: Color::Indexed(5),
+            white: Color::Indexed(15),
+            pale_gray: Color::Indexed(7),
             scale: [
                 Color::Indexed(6),  // cyan
                 Color::Indexed(2),  // green
